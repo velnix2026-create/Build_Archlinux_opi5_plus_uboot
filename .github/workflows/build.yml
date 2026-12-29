@@ -14,11 +14,11 @@ jobs:
 
       - name: Build Image
         run: |
-          chmod +x build_kali_opi5plus.sh
-          sudo bash build_kali_opi5plus.sh
+          chmod +x kali_opi5_plus_full_uboot.sh
+          sudo bash kali_opi5_plus_full_uboot
 
       - name: Compress Image
-        run: sudo zstd -T0 -10 /opt/kali-opi5plus-build/kali-orangepi5plus-RK3588-*.img -o Kali-OPi5Plus-UEFI.img.zst
+        run: sudo zstd -T0 -10 /root/build_image_opi5plus/kali-orangepi5plus-RK3588-*.img -o Kali-OPi5Plus-UEFI.img.zst
 
       - name: Upload Build
         uses: actions/upload-artifact@v4
