@@ -1,1643 +1,393 @@
 #!/usr/bin/env bash
-set -euo pipefail
-                                                                                                                                                        LOG_DIR="/home/cloner/build_image_opi5plus/logs"
-mkdir -p "${LOG_DIR}"                                                                                                                                   rm -f "${LOG_DIR}/full_run.log" "${LOG_DIR}/LAST_ERROR.txt"
-exec > >(stdbuf -oL -eL tee -a "${LOG_DIR}/full_run.log") 2>&1                                                                                          
-error_reporter() {
-  local rc=$?
-  if [[ $rc -ne 0 ]]; then                                                                                                                                  echo ""
-    echo "============================================================"
-    echo "[CRASH DETECTED] Script stopped with exit code: $rc"                                                                                              echo "Extracting exact error context into: ${LOG_DIR}/LAST_ERROR.txt"                                                                                   echo "============================================================"
-    grep -i -B 5 -A 5 -E "error:|fatal:|failed|cannot|no such file" "${LOG_DIR}/full_run.log" | cat > "${LOG_DIR}/LAST_ERROR.txt" || tail -n 30 "${LOG_DIR}/full_run.log" > "${LOG_DIR}/LAST_ERROR.txt"
-    cat "${LOG_DIR}/LAST_ERROR.txt"                                                                                                                         echo "============================================================"                                                                                     echo "Full report saved at: ${LOG_DIR}/LAST_ERROR.txt"
-    echo "============================================================"                                                                                   fi
-}
-trap error_reporter EXIT
+set -Eeuo pipefail
 
-                                                                                                                                                        if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+# ==============================================================================
+# Kali Linux Full Hardware + Full Kernel Modules (6.1.99) + U-Boot + extlinux
+# Target: Orange Pi 5 Plus (RK3588) | Partition Layout: p1=EFI, p2=Boot, p3=Root(4.5G), p4=Swap(1G)
+# Output: Auto-compressed .img.zst (~1.3 GB)
+# ==============================================================================
+
+if [[ $EUID -ne 0 ]]; then
   echo "ERROR: Please run as root (sudo bash $0)"
   exit 1
 fi
-                                                                                                                                                        # ==============================================================================
-# Main Configuration (Partitions, Credentials, Paths)
-# ==============================================================================
-BUILD_VER="1.0-KALI-FULL-HW"
-WORKDIR="/home/cloner/build_image_opi5plus"
-STATE_DIR="${WORKDIR}/state"
-OUT_IMG="${WORKDIR}/Kali-OrangePi5Plus-RK3588-${BUILD_VER}-UEFI.img"
-MNT="${WORKDIR}/mnt"
-ROOTFS="${WORKDIR}/rootfs"                                                                                                                              KSRC_DIR="${WORKDIR}/src"                                                                                                                               
-KALI_MIRROR="http://http.kali.org/kali"
-KALI_SUITE="kali-rolling"
 
-DEFAULT_USER="cloner"
-DEFAULT_PASS="farzad"
-ROOT_PASS="farzad"
-VNC_PASS="farzad"
-HOSTNAME_STR="kali"
-IMG_SIZE_GB="50"
-LOOPDEV=""
-
-mkdir -p "${WORKDIR}" "${STATE_DIR}" "${MNT}" "${ROOTFS}" "${KSRC_DIR}"
-
-HOST_ARCH="$(uname -m)"
-if [[ "${HOST_ARCH}" == "aarch64" ]]; then
-  CROSS_OPT=""
-else
-  CROSS_OPT="CROSS_COMPILE=aarch64-linux-gnu-"
-fi
-
-# ==============================================================================
-# Cleanup & Resilient Network Functions (Auto-Resume, Infinite Retry)
-# ==============================================================================                                                                        cleanup() {                                                                                                                                               local rc=$?
-  set +e
-  umount -lf "${MNT}/boot/efi" 2>/dev/null || true
-  umount -lf "${MNT}/boot" 2>/dev/null || true
-  umount -lf "${MNT}/dev/pts" 2>/dev/null || true
-  umount -lf "${MNT}/dev" 2>/dev/null || true
-  umount -lf "${MNT}/proc" 2>/dev/null || true
-  umount -lf "${MNT}/sys" 2>/dev/null || true
-  umount -lf "${MNT}" 2>/dev/null || true
-  if [[ -n "${LOOPDEV}" ]]; then
-    losetup -d "${LOOPDEV}" 2>/dev/null || true
-  fi                                                                                                                                                      return "${rc}"
-}                                                                                                                                                       trap 'cleanup; error_reporter' EXIT
-                                                                                                                                                        wait_for_net() {
-  while ! curl -fsI --connect-timeout 5 --max-time 10 "${KALI_MIRROR}/dists/${KALI_SUITE}/Release" >/dev/null 2>&1; do                                      echo "[WAIT-NET] Network unreachable. Retrying in 5s (Press Ctrl+C to abort)..."                                                                        sleep 5                                                                                                                                               done
-}
-
-smart_git_clone() {
-  local repo_path="$1"
-  local branch="$2"
-  local dest="$3"
-  local urls=(
-    "https://github.com/${repo_path}.git"
-  )
-  local idx=0
-  while true; do
-    wait_for_net
-    local current_url="${urls[$idx]}"
-    echo "[GIT] Fetching ${repo_path} (branch: ${branch}) from ${current_url} ..."
-    if [[ -d "${dest}/.git" ]]; then
-      git -C "${dest}" remote set-url origin "${current_url}"
-      if git -C "${dest}" fetch --depth=1 origin "${branch}" && git -C "${dest}" checkout -B "${branch}" FETCH_HEAD; then
-        echo "[OK] Repository fetched successfully: ${dest}"
-        return 0
-      fi
-    else
-      rm -rf "${dest}"
-      if git clone --depth=1 -b "${branch}" "${current_url}" "${dest}"; then
-        echo "[OK] Repository cloned successfully: ${dest}"
-        return 0
-      fi
-    fi
-    echo "[RETRY] Git transfer interrupted. Cleaning partial data and retrying in 5s..."
-    rm -rf "${dest}"
-    idx=$(( (idx + 1) % ${#urls[@]} ))
-    sleep 5
-  done
-}
-
-run_step() {
-  local step_id="$1"
-  local step_title="$2"
-  local fn="$3"
-  local marker="${STATE_DIR}/${step_id}.done"
-  if [[ -f "${marker}" ]]; then
-    echo "============================================================"
-    echo "[SKIP] ${step_title} (Already completed)"
-    echo "============================================================"
-    return 0
-  fi
-  echo "============================================================"
-  echo "[START] ${step_title}"
-  echo "============================================================"
-  "${fn}"
-  touch "${marker}"
-  echo "[DONE] ${step_title}"
-}
-
-# ==============================================================================
-# Step 1: Install Host Dependencies
-# ==============================================================================
-step_deps() {
-  export DEBIAN_FRONTEND=noninteractive
-  while true; do
-    wait_for_net
-    if apt-get update && apt-get -o Dpkg::Progress-Fancy="1" install -y --no-install-recommends \
-      debootstrap parted gdisk dosfstools e2fsprogs \
-      wget curl xz-utils zstd ca-certificates gnupg \
-      build-essential bc bison flex libssl-dev libelf-dev dwarves \
-      ncurses-dev kmod cpio git rsync u-boot-tools device-tree-compiler \
-      qemu-user-binfmt binfmt-support gcc-aarch64-linux-gnu grub-efi-arm64-bin; then
-      break
-    fi
-    echo "[RETRY] Dependency installation failed. Retrying in 5s..."
-    sleep 5
-  done
-  update-binfmts --enable qemu-aarch64 2>/dev/null || true
-}
-
-# ==============================================================================
-# Step 2: Fetch Official Rockchip 6.1 Kernel & Orange Pi Firmware
-# ==============================================================================
-step_fetch_sources() {
-  smart_git_clone "orangepi-xunlong/linux-orangepi" "orange-pi-6.1-rk35xx" "${KSRC_DIR}/linux-orangepi"
-  smart_git_clone "orangepi-xunlong/firmware" "master" "${KSRC_DIR}/orangepi-firmware"
-}
-
-# ==============================================================================
-# Step 3: Enable All Modules (allmodconfig + Full RK3588 Hardware) & Compile
-# ==============================================================================
-step_compile_kernel() {
-  cd "${KSRC_DIR}/linux-orangepi"
-
-  make ARCH=arm64 ${CROSS_OPT} allmodconfig
-  cp .config /tmp/allmod.config
-  make ARCH=arm64 ${CROSS_OPT} rockchip_linux_defconfig
-  cp .config /tmp/rk_base.config
-  ./scripts/kconfig/merge_config.sh -m /tmp/allmod.config /tmp/rk_base.config
-  mv .config /tmp/merged.config
-  ./scripts/kconfig/merge_config.sh -m /tmp/merged.config /tmp/rk_base.config
-  make ARCH=arm64 ${CROSS_OPT} olddefconfig
-
-  local cfg=".config"
-  local force_yes=(
-    ARCH_ROCKCHIP ARM64_VA_BITS_48 CPU_FREQ ARM_ROCKCHIP_CPUFREQ
-    MFD_RK806 MFD_RK806_I2C MFD_RK806_SPI REGULATOR_RK806
-    ROCKCHIP_THERMAL SENSORS_PWM_FAN PWM_ROCKCHIP
-    RTC_DRV_HYM8563 RC_CORE IR_GPIO_CIR KEYBOARD_ADC LEDS_GPIO LEDS_PWM
-    MTD MTD_SPI_NOR SPI_ROCKCHIP_SFC MMC DW_MMC DW_MMC_ROCKCHIP MMC_SDHCI MMC_SDHCI_OF_DWCMSHC
-    PCIE_ROCKCHIP_HOST PCIE_DW_ROCKCHIP PHY_ROCKCHIP_NANENG_COMBO_PHY PHY_ROCKCHIP_PCIE
-    USB USB_XHCI_HCD USB_EHCI_HCD USB_OHCI_HCD USB_DWC3 USB_DWC3_ROCKCHIP
-    TYPEC TYPEC_TCPM TYPEC_FUSB302 PHY_ROCKCHIP_INNO_USB2 PHY_ROCKCHIP_USBDP
-    DRM DRM_ROCKCHIP ROCKCHIP_DW_HDMI_QP ROCKCHIP_DW_MIPI_DSI2
-    DRM_MALI_DISPLAY MALI_BIFROST MALI_CSF_SUPPORT
-    ROCKCHIP_RKNPU ROCKCHIP_MPP_SERVICE ROCKCHIP_MPP_VDPU1 ROCKCHIP_MPP_VDPU2
-    ROCKCHIP_MPP_VEPU1 ROCKCHIP_MPP_VEPU2 ROCKCHIP_MPP_RKVDEC ROCKCHIP_MPP_RKVDEC2
-    ROCKCHIP_MPP_RKVENC ROCKCHIP_MPP_RKVENC2 VIDEO_ROCKCHIP_RGA VIDEO_ROCKCHIP_HDMIRX
-    VIDEO_ROCKCHIP_CIF VIDEO_ROCKCHIP_ISP
-    SOUND SND_SOC SND_SOC_ROCKCHIP SND_SOC_ROCKCHIP_I2S_TDM SND_SOC_ES8388
-    SND_SOC_HDMI_CODEC SND_SIMPLE_CARD
-    NETDEVICES ETHERNET NET_VENDOR_REALTEK R8169
-    WIRELESS CFG80211 MAC80211 MAC80211_MESH RFKILL
-    BT BT_RFCOMM BT_BNEP BT_HIDP BT_HCIBTUSB BT_HCIUART
-    TUN TAP VETH BRIDGE VLAN_8021Q BONDING WIREGUARD
-    NETFILTER NF_TABLES IP_NF_IPTABLES IP6_NF_IPTABLES
-    EXT4_FS BTRFS_FS XFS_FS VFAT_FS EXFAT_FS NTFS3_FS FUSE_FS OVERLAY_FS SQUASHFS
-    SECURITY SECURITY_LANDLOCK SECURITY_APPARMOR SECURITY_YAMA DM_CRYPT
-    GPIO_SYSFS GPIO_CDEV I2C_CHARDEV SPI_SPIDEV
-  )
-
-  for opt in "${force_yes[@]}"; do
-    ./scripts/config --file "${cfg}" --enable "${opt}" 2>/dev/null || true
-  done
-
-  ./scripts/config --file .config --disable WERROR
-  ./scripts/config --file .config --disable ROCKCHIP_MINIDUMP
-  ./scripts/config --file .config --disable DRM_ROCKCHIP_VVOP
-  ./scripts/config --file .config --disable MALI_KUTF
-  ./scripts/config --file .config --disable MALI_MIDGARD
-  ./scripts/config --file .config --disable MALI400
-  ./scripts/config --file .config --disable CLK_REGMAP
-  ./scripts/config --file .config --disable MESON_CLK_REGMAP
-  ./scripts/config --file .config --disable VIDEO_AR0822
-  ./scripts/config --file .config --disable AD5592R
-  ./scripts/config --file .config --disable ADXL313
-  ./scripts/config --file .config --disable AD_SIGMA_DELTA
-  ./scripts/config --file .config --disable BATTERY_CW2017
-  ./scripts/config --file .config --disable BATTERY_UG3105
-  ./scripts/config --file .config --disable BT_HCIBLUECARD
-  ./scripts/config --file .config --disable BT_HCIBT3C
-  ./scripts/config --file .config --disable BT_HCIUART_3WIRE
-  ./scripts/config --file .config --disable BT_HCIUART_BCSP
-  ./scripts/config --file .config --disable BT_QCA
-  ./scripts/config --file .config --disable BT_QCOMSMD
-  ./scripts/config --file .config --disable CHARGER_RK818
-  ./scripts/config --file .config --disable CHARGER_SC8551
-  ./scripts/config --file .config --disable CHARGER_SGM41542
-  ./scripts/config --file .config --disable CHARGER_SMB347
-  ./scripts/config --file .config --disable CHARGER_SURFACE
-  ./scripts/config --file .config --disable COMEDI_ADV_PCI1710
-  ./scripts/config --file .config --disable COMEDI_ADV_PCI_DIO
-  ./scripts/config --file .config --disable CYPRESS_FIRMWARE
-  ./scripts/config --file .config --disable DVB_USB_A800
-  ./scripts/config --file .config --disable DVB_USB_DIB3000MC
-  ./scripts/config --file .config --disable DVB_USB_DIBUSB_MC
-  ./scripts/config --file .config --disable FB_TFT_ILI9341
-  ./scripts/config --file .config --disable FPGA_DFL_FME_REGION
-  ./scripts/config --file .config --disable IIO_TRIGGER
-  ./scripts/config --file .config --disable INPUT_PM8941_PWRKEY
-  ./scripts/config --file .config --disable INPUT_PM8XXX_VIBRATOR
-  ./scripts/config --file .config --disable INPUT_TOUCHSCREEN
-  ./scripts/config --file .config --disable JOYSTICK_GF2K
-  ./scripts/config --file .config --disable JOYSTICK_GRIP
-  ./scripts/config --file .config --disable JOYSTICK_GRIP_MP
-  ./scripts/config --file .config --disable JOYSTICK_GUILLEMOT
-  ./scripts/config --file .config --disable JOYSTICK_IFORCE_232
-  ./scripts/config --file .config --disable JOYSTICK_IFORCE_USB
-  ./scripts/config --file .config --disable JOYSTICK_INTERACT
-  ./scripts/config --file .config --disable KEYBOARD_ADP5589
-  ./scripts/config --file .config --disable KEYBOARD_BCM
-  ./scripts/config --file .config --disable KEYBOARD_CAP11XX
-  ./scripts/config --file .config --disable KEYBOARD_CROS_EC
-  ./scripts/config --file .config --disable KEYBOARD_OPENCORES
-  ./scripts/config --file .config --disable KEYBOARD_PINEPHONE
-  ./scripts/config --file .config --disable KEYBOARD_QT1050
-  ./scripts/config --file .config --disable KEYBOARD_QT2160
-  ./scripts/config --file .config --disable NVMEM_ROCKCHIP_SECURE_OTP
-  ./scripts/config --file .config --disable NVMEM_ROCKCHIP_SEC_OTP
-  ./scripts/config --file .config --disable NVMEM_SC27XX_EFUSE
-  ./scripts/config --file .config --disable OF_UNITTEST
-  ./scripts/config --file .config --disable POWER_RESET_QCOM_PON
-  ./scripts/config --file .config --disable RK_FLASH
-  ./scripts/config --file .config --disable RK_NAND
-  ./scripts/config --file .config --disable ROCKCHIP_SARADC
-  ./scripts/config --file .config --disable INPUT_SENSORS
-  ./scripts/config --file .config --disable MFD_DISPLAY_SERDES
-  ./scripts/config --file .config --disable SENSORS_INTEL_M10_BMC_HWMON
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_APOLLO
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_DECEXT
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_DECTLK
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_LTLK
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_SOFT
-  ./scripts/config --file .config --disable TOUCHSCREEN_GT9XX
-  ./scripts/config --file .config --disable TOUCHSCREEN_PARADE_I2C
-  ./scripts/config --file .config --disable TOUCHSCREEN_PARADE_LOADER
-  ./scripts/config --file .config --disable TOUCHSCREEN_PIXCIR
-  ./scripts/config --file .config --disable TOUCHSCREEN_RM_TS
-  ./scripts/config --file .config --disable TOUCHSCREEN_S6SY761
-  ./scripts/config --file .config --disable TOUCHSCREEN_SILEAD
-  ./scripts/config --file .config --disable TOUCHSCREEN_TSC2005
-  ./scripts/config --file .config --disable TOUCHSCREEN_TSC2007_IIO
-  ./scripts/config --file .config --disable TOUCHSCREEN_WACOM_W8001
-  ./scripts/config --file .config --disable USB_GL860
-  ./scripts/config --file .config --disable USB_GSPCA_JL2005BCD
-  ./scripts/config --file .config --disable USB_GSPCA_KINECT
-  ./scripts/config --file .config --disable USB_GSPCA_KONICA
-  ./scripts/config --file .config --disable USB_GSPCA_OV534
-  ./scripts/config --file .config --disable VIDEOBUF2_DMA_SG
-  ./scripts/config --file .config --disable VIDEO_AR2020
-  ./scripts/config --file .config --disable VIDEO_AW36518
-  ./scripts/config --file .config --disable VIDEO_CX88_ALSA
-  ./scripts/config --file .config --disable VIDEO_CX88_BLACKBIRD
-  ./scripts/config --file .config --disable VIDEO_GC05A2
-  ./scripts/config --file .config --disable VIDEO_GC08A3
-  ./scripts/config --file .config --disable VIDEO_MAX96712
-  ./scripts/config --file .config --disable VIDEO_MAX96714
-  ./scripts/config --file .config --disable VIDEO_MAX96722
-  ./scripts/config --file .config --disable VIDEO_MAX96756
-  ./scripts/config --file .config --disable VIDEO_MEDIATEK_MDP3
-  ./scripts/config --file .config --disable VIDEO_MIS2031
-  ./scripts/config --file .config --disable VIDEO_MIS4001
-  ./scripts/config --file .config --disable VIDEO_OG01A10
-  ./scripts/config --file .config --disable VIDEO_OG01A1B
-  ./scripts/config --file .config --disable VIDEO_OG02B10
-  ./scripts/config --file .config --disable VIDEO_OS02K10
-  ./scripts/config --file .config --disable VIDEO_OS04D10
-  ./scripts/config --file .config --disable VIDEO_QCOM_CAMSS
-  ./scripts/config --file .config --disable VIDEO_QCOM_VENUS
-  ./scripts/config --file .config --disable VIDEO_RK1608
-  ./scripts/config --file .config --disable VIDEO_ROCKCHIP_ISPP
-  ./scripts/config --file .config --disable VIDEO_ROCKCHIP_PREISP
-  ./scripts/config --file .config --disable VIDEO_SC1346
-  ./scripts/config --file .config --disable VIDEO_SC223A
-  ./scripts/config --file .config --disable VIDEO_SC2355
-  ./scripts/config --file .config --disable VIDEO_SC301IOT
-  ./scripts/config --file .config --disable VIDEO_SC3336
-  ./scripts/config --file .config --disable VIDEO_SC3336P
-  ./scripts/config --file .config --disable VIDEO_SC3338
-  ./scripts/config --file .config --disable VIDEO_SC430CS
-  ./scripts/config --file .config --disable VIDEO_SC4336
-  ./scripts/config --file .config --disable VIDEO_SC4336P
-  ./scripts/config --file .config --disable VIDEO_SC450AI
-  ./scripts/config --file .config --disable VIDEO_SC5336
-  ./scripts/config --file .config --disable VIDEO_SC830AI
-  ./scripts/config --file .config --disable VIDEO_SC831AI
-  ./scripts/config --file .config --disable VIDEO_SC850SL
-  ./scripts/config --file .config --disable VIDEO_SUN6I_MIPI_CSI2
-  ./scripts/config --file .config --disable ROCKCHIP_SARADC
-  ./scripts/config --file .config --disable INPUT_SENSORS
-  ./scripts/config --file .config --disable MFD_DISPLAY_SERDES
-  ./scripts/config --file .config --set-val IIO y
-
-  ./scripts/config --file .config --disable TOUCHSCREEN_CYPRESS_CYTTSP5
-  ./scripts/config --file .config --disable TOUCHSCREEN_FOCALTECH
-  ./scripts/config --file .config --disable TOUCHSCREEN_CYPRESS_CYTTSP5
-  ./scripts/config --file .config --disable TOUCHSCREEN_FOCALTECH
-  ./scripts/config --file .config --disable STMMAC_UIO
-  ./scripts/config --file .config --set-val RK_CMA_PROCFS y
-  ./scripts/config --file .config --set-val DMABUF_HEAPS_ROCKCHIP_CMA_HEAP y
-  ./scripts/config --file .config --set-val NETFILTER_XT_TARGET_SECMARK y
-  ./scripts/config --file .config --set-val DMABUF_HEAPS_SRAM y
-  ./scripts/config --file .config --set-val COMEDI_PCMAD y
-  ./scripts/config --file .config --set-val BCMA y
-  ./scripts/config --file .config --set-val TEST_MIN_HEAP y
-  ./scripts/config --file .config --set-val INPUT_CMA3000 y
-  ./scripts/config --file .config --set-val USB_HCD_BCMA y
-  ./scripts/config --file .config --set-val INPUT_CMA3000_I2C y
-  ./scripts/config --file .config --set-val NETFILTER_XT_TARGET_CONNSECMARK y
-  ./scripts/config --file .config --set-val DMABUF_HEAPS y
-  ./scripts/config --file .config --set-val RK_DMABUF_HEAPS y
-  ./scripts/config --file .config --set-val RK_DMABUF_HEAPS y_CMA
-  ./scripts/config --file .config --disable MALI400
-  ./scripts/config --file .config --disable CLK_REGMAP
-  ./scripts/config --file .config --disable MESON_CLK_REGMAP
-  ./scripts/config --file .config --disable VIDEO_AR0822
-  ./scripts/config --file .config --disable AD5592R
-  ./scripts/config --file .config --disable ADXL313
-  ./scripts/config --file .config --disable AD_SIGMA_DELTA
-  ./scripts/config --file .config --disable BATTERY_CW2017
-  ./scripts/config --file .config --disable BATTERY_UG3105
-  ./scripts/config --file .config --disable BT_HCIBLUECARD
-  ./scripts/config --file .config --disable BT_HCIBT3C
-  ./scripts/config --file .config --disable BT_HCIUART_3WIRE
-  ./scripts/config --file .config --disable BT_HCIUART_BCSP
-  ./scripts/config --file .config --disable BT_QCA
-  ./scripts/config --file .config --disable BT_QCOMSMD
-  ./scripts/config --file .config --disable CHARGER_RK818
-  ./scripts/config --file .config --disable CHARGER_SC8551
-  ./scripts/config --file .config --disable CHARGER_SGM41542
-  ./scripts/config --file .config --disable CHARGER_SMB347
-  ./scripts/config --file .config --disable CHARGER_SURFACE
-  ./scripts/config --file .config --disable COMEDI_ADV_PCI1710
-  ./scripts/config --file .config --disable COMEDI_ADV_PCI_DIO
-  ./scripts/config --file .config --disable CYPRESS_FIRMWARE
-  ./scripts/config --file .config --disable DVB_USB_A800
-  ./scripts/config --file .config --disable DVB_USB_DIB3000MC
-  ./scripts/config --file .config --disable DVB_USB_DIBUSB_MC
-  ./scripts/config --file .config --disable FB_TFT_ILI9341
-  ./scripts/config --file .config --disable FPGA_DFL_FME_REGION
-  ./scripts/config --file .config --disable IIO_TRIGGER
-  ./scripts/config --file .config --disable INPUT_PM8941_PWRKEY
-  ./scripts/config --file .config --disable INPUT_PM8XXX_VIBRATOR
-  ./scripts/config --file .config --disable INPUT_TOUCHSCREEN
-  ./scripts/config --file .config --disable JOYSTICK_GF2K
-  ./scripts/config --file .config --disable JOYSTICK_GRIP
-  ./scripts/config --file .config --disable JOYSTICK_GRIP_MP
-  ./scripts/config --file .config --disable JOYSTICK_GUILLEMOT
-  ./scripts/config --file .config --disable JOYSTICK_IFORCE_232
-  ./scripts/config --file .config --disable JOYSTICK_IFORCE_USB
-  ./scripts/config --file .config --disable JOYSTICK_INTERACT
-  ./scripts/config --file .config --disable KEYBOARD_ADP5589
-  ./scripts/config --file .config --disable KEYBOARD_BCM
-  ./scripts/config --file .config --disable KEYBOARD_CAP11XX
-  ./scripts/config --file .config --disable KEYBOARD_CROS_EC
-  ./scripts/config --file .config --disable KEYBOARD_OPENCORES
-  ./scripts/config --file .config --disable KEYBOARD_PINEPHONE
-  ./scripts/config --file .config --disable KEYBOARD_QT1050
-  ./scripts/config --file .config --disable KEYBOARD_QT2160
-  ./scripts/config --file .config --disable NVMEM_ROCKCHIP_SECURE_OTP
-  ./scripts/config --file .config --disable NVMEM_ROCKCHIP_SEC_OTP
-  ./scripts/config --file .config --disable NVMEM_SC27XX_EFUSE
-  ./scripts/config --file .config --disable OF_UNITTEST
-  ./scripts/config --file .config --disable POWER_RESET_QCOM_PON
-  ./scripts/config --file .config --disable RK_FLASH
-  ./scripts/config --file .config --disable RK_NAND
-  ./scripts/config --file .config --disable ROCKCHIP_SARADC
-  ./scripts/config --file .config --disable INPUT_SENSORS
-  ./scripts/config --file .config --disable MFD_DISPLAY_SERDES
-  ./scripts/config --file .config --disable SENSORS_INTEL_M10_BMC_HWMON
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_APOLLO
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_DECEXT
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_DECTLK
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_LTLK
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_SOFT
-  ./scripts/config --file .config --disable TOUCHSCREEN_GT9XX
-  ./scripts/config --file .config --disable TOUCHSCREEN_PARADE_I2C
-  ./scripts/config --file .config --disable TOUCHSCREEN_PARADE_LOADER
-  ./scripts/config --file .config --disable TOUCHSCREEN_PIXCIR
-  ./scripts/config --file .config --disable TOUCHSCREEN_RM_TS
-  ./scripts/config --file .config --disable TOUCHSCREEN_S6SY761
-  ./scripts/config --file .config --disable TOUCHSCREEN_SILEAD
-  ./scripts/config --file .config --disable TOUCHSCREEN_TSC2005
-  ./scripts/config --file .config --disable TOUCHSCREEN_TSC2007_IIO
-  ./scripts/config --file .config --disable TOUCHSCREEN_WACOM_W8001
-  ./scripts/config --file .config --disable USB_GL860
-  ./scripts/config --file .config --disable USB_GSPCA_JL2005BCD
-  ./scripts/config --file .config --disable USB_GSPCA_KINECT
-  ./scripts/config --file .config --disable USB_GSPCA_KONICA
-  ./scripts/config --file .config --disable USB_GSPCA_OV534
-  ./scripts/config --file .config --disable VIDEOBUF2_DMA_SG
-  ./scripts/config --file .config --disable VIDEO_AR2020
-  ./scripts/config --file .config --disable VIDEO_AW36518
-  ./scripts/config --file .config --disable VIDEO_CX88_ALSA
-  ./scripts/config --file .config --disable VIDEO_CX88_BLACKBIRD
-  ./scripts/config --file .config --disable VIDEO_GC05A2
-  ./scripts/config --file .config --disable VIDEO_GC08A3
-  ./scripts/config --file .config --disable VIDEO_MAX96712
-  ./scripts/config --file .config --disable VIDEO_MAX96714
-  ./scripts/config --file .config --disable VIDEO_MAX96722
-  ./scripts/config --file .config --disable VIDEO_MAX96756
-  ./scripts/config --file .config --disable VIDEO_MEDIATEK_MDP3
-  ./scripts/config --file .config --disable VIDEO_MIS2031
-  ./scripts/config --file .config --disable VIDEO_MIS4001
-  ./scripts/config --file .config --disable VIDEO_OG01A10
-  ./scripts/config --file .config --disable VIDEO_OG01A1B
-  ./scripts/config --file .config --disable VIDEO_OG02B10
-  ./scripts/config --file .config --disable VIDEO_OS02K10
-  ./scripts/config --file .config --disable VIDEO_OS04D10
-  ./scripts/config --file .config --disable VIDEO_QCOM_CAMSS
-  ./scripts/config --file .config --disable VIDEO_QCOM_VENUS
-  ./scripts/config --file .config --disable VIDEO_RK1608
-  ./scripts/config --file .config --disable VIDEO_ROCKCHIP_ISPP
-  ./scripts/config --file .config --disable VIDEO_ROCKCHIP_PREISP
-  ./scripts/config --file .config --disable VIDEO_SC1346
-  ./scripts/config --file .config --disable VIDEO_SC223A
-  ./scripts/config --file .config --disable VIDEO_SC2355
-  ./scripts/config --file .config --disable VIDEO_SC301IOT
-  ./scripts/config --file .config --disable VIDEO_SC3336
-  ./scripts/config --file .config --disable VIDEO_SC3336P
-  ./scripts/config --file .config --disable VIDEO_SC3338
-  ./scripts/config --file .config --disable VIDEO_SC430CS
-  ./scripts/config --file .config --disable VIDEO_SC4336
-  ./scripts/config --file .config --disable VIDEO_SC4336P
-  ./scripts/config --file .config --disable VIDEO_SC450AI
-  ./scripts/config --file .config --disable VIDEO_SC5336
-  ./scripts/config --file .config --disable VIDEO_SC830AI
-  ./scripts/config --file .config --disable VIDEO_SC831AI
-  ./scripts/config --file .config --disable VIDEO_SC850SL
-  ./scripts/config --file .config --disable VIDEO_SUN6I_MIPI_CSI2
-  ./scripts/config --file .config --disable ROCKCHIP_SARADC
-  ./scripts/config --file .config --disable INPUT_SENSORS
-  ./scripts/config --file .config --disable MFD_DISPLAY_SERDES
-  ./scripts/config --file .config --set-val IIO y
-
-  ./scripts/config --file .config --disable TOUCHSCREEN_CYPRESS_CYTTSP5
-  ./scripts/config --file .config --disable TOUCHSCREEN_FOCALTECH
-  ./scripts/config --file .config --disable TOUCHSCREEN_CYPRESS_CYTTSP5
-  ./scripts/config --file .config --disable TOUCHSCREEN_FOCALTECH
-  ./scripts/config --file .config --disable STMMAC_UIO
-  ./scripts/config --file .config --set-val RK_CMA_PROCFS y
-  ./scripts/config --file .config --set-val DMABUF_HEAPS_ROCKCHIP_CMA_HEAP y
-  ./scripts/config --file .config --set-val NETFILTER_XT_TARGET_SECMARK y
-  ./scripts/config --file .config --set-val DMABUF_HEAPS_SRAM y
-  ./scripts/config --file .config --set-val COMEDI_PCMAD y
-  ./scripts/config --file .config --set-val BCMA y
-  ./scripts/config --file .config --set-val TEST_MIN_HEAP y
-  ./scripts/config --file .config --set-val INPUT_CMA3000 y
-  ./scripts/config --file .config --set-val USB_HCD_BCMA y
-  ./scripts/config --file .config --set-val INPUT_CMA3000_I2C y
-  ./scripts/config --file .config --set-val NETFILTER_XT_TARGET_CONNSECMARK y
-  ./scripts/config --file .config --set-val DMABUF_HEAPS y
-  ./scripts/config --file .config --set-val RK_DMABUF_HEAPS y
-  ./scripts/config --file .config --set-val RK_DMABUF_HEAPS y_CMA
-  ./scripts/config --file .config --disable MALI_PLATFORM_DEVICETREE
-  ./scripts/config --file .config --disable MALI_BACKEND_FAKE
-  ./scripts/config --file .config --disable MALI_MIDGARD
-  ./scripts/config --file .config --disable MALI400
-  ./scripts/config --file .config --disable CLK_REGMAP
-  ./scripts/config --file .config --disable MESON_CLK_REGMAP
-  ./scripts/config --file .config --disable VIDEO_AR0822
-  ./scripts/config --file .config --disable AD5592R
-  ./scripts/config --file .config --disable ADXL313
-  ./scripts/config --file .config --disable AD_SIGMA_DELTA
-  ./scripts/config --file .config --disable BATTERY_CW2017
-  ./scripts/config --file .config --disable BATTERY_UG3105
-  ./scripts/config --file .config --disable BT_HCIBLUECARD
-  ./scripts/config --file .config --disable BT_HCIBT3C
-  ./scripts/config --file .config --disable BT_HCIUART_3WIRE
-  ./scripts/config --file .config --disable BT_HCIUART_BCSP
-  ./scripts/config --file .config --disable BT_QCA
-  ./scripts/config --file .config --disable BT_QCOMSMD
-  ./scripts/config --file .config --disable CHARGER_RK818
-  ./scripts/config --file .config --disable CHARGER_SC8551
-  ./scripts/config --file .config --disable CHARGER_SGM41542
-  ./scripts/config --file .config --disable CHARGER_SMB347
-  ./scripts/config --file .config --disable CHARGER_SURFACE
-  ./scripts/config --file .config --disable COMEDI_ADV_PCI1710
-  ./scripts/config --file .config --disable COMEDI_ADV_PCI_DIO
-  ./scripts/config --file .config --disable CYPRESS_FIRMWARE
-  ./scripts/config --file .config --disable DVB_USB_A800
-  ./scripts/config --file .config --disable DVB_USB_DIB3000MC
-  ./scripts/config --file .config --disable DVB_USB_DIBUSB_MC
-  ./scripts/config --file .config --disable FB_TFT_ILI9341
-  ./scripts/config --file .config --disable FPGA_DFL_FME_REGION
-  ./scripts/config --file .config --disable IIO_TRIGGER
-  ./scripts/config --file .config --disable INPUT_PM8941_PWRKEY
-  ./scripts/config --file .config --disable INPUT_PM8XXX_VIBRATOR
-  ./scripts/config --file .config --disable INPUT_TOUCHSCREEN
-  ./scripts/config --file .config --disable JOYSTICK_GF2K
-  ./scripts/config --file .config --disable JOYSTICK_GRIP
-  ./scripts/config --file .config --disable JOYSTICK_GRIP_MP
-  ./scripts/config --file .config --disable JOYSTICK_GUILLEMOT
-  ./scripts/config --file .config --disable JOYSTICK_IFORCE_232
-  ./scripts/config --file .config --disable JOYSTICK_IFORCE_USB
-  ./scripts/config --file .config --disable JOYSTICK_INTERACT
-  ./scripts/config --file .config --disable KEYBOARD_ADP5589
-  ./scripts/config --file .config --disable KEYBOARD_BCM
-  ./scripts/config --file .config --disable KEYBOARD_CAP11XX
-  ./scripts/config --file .config --disable KEYBOARD_CROS_EC
-  ./scripts/config --file .config --disable KEYBOARD_OPENCORES
-  ./scripts/config --file .config --disable KEYBOARD_PINEPHONE
-  ./scripts/config --file .config --disable KEYBOARD_QT1050
-  ./scripts/config --file .config --disable KEYBOARD_QT2160
-  ./scripts/config --file .config --disable NVMEM_ROCKCHIP_SECURE_OTP
-  ./scripts/config --file .config --disable NVMEM_ROCKCHIP_SEC_OTP
-  ./scripts/config --file .config --disable NVMEM_SC27XX_EFUSE
-  ./scripts/config --file .config --disable OF_UNITTEST
-  ./scripts/config --file .config --disable POWER_RESET_QCOM_PON
-  ./scripts/config --file .config --disable RK_FLASH
-  ./scripts/config --file .config --disable RK_NAND
-  ./scripts/config --file .config --disable ROCKCHIP_SARADC
-  ./scripts/config --file .config --disable INPUT_SENSORS
-  ./scripts/config --file .config --disable MFD_DISPLAY_SERDES
-  ./scripts/config --file .config --disable SENSORS_INTEL_M10_BMC_HWMON
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_APOLLO
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_DECEXT
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_DECTLK
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_LTLK
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_SOFT
-  ./scripts/config --file .config --disable TOUCHSCREEN_GT9XX
-  ./scripts/config --file .config --disable TOUCHSCREEN_PARADE_I2C
-  ./scripts/config --file .config --disable TOUCHSCREEN_PARADE_LOADER
-  ./scripts/config --file .config --disable TOUCHSCREEN_PIXCIR
-  ./scripts/config --file .config --disable TOUCHSCREEN_RM_TS
-  ./scripts/config --file .config --disable TOUCHSCREEN_S6SY761
-  ./scripts/config --file .config --disable TOUCHSCREEN_SILEAD
-  ./scripts/config --file .config --disable TOUCHSCREEN_TSC2005
-  ./scripts/config --file .config --disable TOUCHSCREEN_TSC2007_IIO
-  ./scripts/config --file .config --disable TOUCHSCREEN_WACOM_W8001
-  ./scripts/config --file .config --disable USB_GL860
-  ./scripts/config --file .config --disable USB_GSPCA_JL2005BCD
-  ./scripts/config --file .config --disable USB_GSPCA_KINECT
-  ./scripts/config --file .config --disable USB_GSPCA_KONICA
-  ./scripts/config --file .config --disable USB_GSPCA_OV534
-  ./scripts/config --file .config --disable VIDEOBUF2_DMA_SG
-  ./scripts/config --file .config --disable VIDEO_AR2020
-  ./scripts/config --file .config --disable VIDEO_AW36518
-  ./scripts/config --file .config --disable VIDEO_CX88_ALSA
-  ./scripts/config --file .config --disable VIDEO_CX88_BLACKBIRD
-  ./scripts/config --file .config --disable VIDEO_GC05A2
-  ./scripts/config --file .config --disable VIDEO_GC08A3
-  ./scripts/config --file .config --disable VIDEO_MAX96712
-  ./scripts/config --file .config --disable VIDEO_MAX96714
-  ./scripts/config --file .config --disable VIDEO_MAX96722
-  ./scripts/config --file .config --disable VIDEO_MAX96756
-  ./scripts/config --file .config --disable VIDEO_MEDIATEK_MDP3
-  ./scripts/config --file .config --disable VIDEO_MIS2031
-  ./scripts/config --file .config --disable VIDEO_MIS4001
-  ./scripts/config --file .config --disable VIDEO_OG01A10
-  ./scripts/config --file .config --disable VIDEO_OG01A1B
-  ./scripts/config --file .config --disable VIDEO_OG02B10
-  ./scripts/config --file .config --disable VIDEO_OS02K10
-  ./scripts/config --file .config --disable VIDEO_OS04D10
-  ./scripts/config --file .config --disable VIDEO_QCOM_CAMSS
-  ./scripts/config --file .config --disable VIDEO_QCOM_VENUS
-  ./scripts/config --file .config --disable VIDEO_RK1608
-  ./scripts/config --file .config --disable VIDEO_ROCKCHIP_ISPP
-  ./scripts/config --file .config --disable VIDEO_ROCKCHIP_PREISP
-  ./scripts/config --file .config --disable VIDEO_SC1346
-  ./scripts/config --file .config --disable VIDEO_SC223A
-  ./scripts/config --file .config --disable VIDEO_SC2355
-  ./scripts/config --file .config --disable VIDEO_SC301IOT
-  ./scripts/config --file .config --disable VIDEO_SC3336
-  ./scripts/config --file .config --disable VIDEO_SC3336P
-  ./scripts/config --file .config --disable VIDEO_SC3338
-  ./scripts/config --file .config --disable VIDEO_SC430CS
-  ./scripts/config --file .config --disable VIDEO_SC4336
-  ./scripts/config --file .config --disable VIDEO_SC4336P
-  ./scripts/config --file .config --disable VIDEO_SC450AI
-  ./scripts/config --file .config --disable VIDEO_SC5336
-  ./scripts/config --file .config --disable VIDEO_SC830AI
-  ./scripts/config --file .config --disable VIDEO_SC831AI
-  ./scripts/config --file .config --disable VIDEO_SC850SL
-  ./scripts/config --file .config --disable VIDEO_SUN6I_MIPI_CSI2
-  ./scripts/config --file .config --disable ROCKCHIP_SARADC
-  ./scripts/config --file .config --disable INPUT_SENSORS
-  ./scripts/config --file .config --disable MFD_DISPLAY_SERDES
-  ./scripts/config --file .config --set-val IIO y
-
-  ./scripts/config --file .config --disable TOUCHSCREEN_CYPRESS_CYTTSP5
-  ./scripts/config --file .config --disable TOUCHSCREEN_FOCALTECH
-  ./scripts/config --file .config --disable TOUCHSCREEN_CYPRESS_CYTTSP5
-  ./scripts/config --file .config --disable TOUCHSCREEN_FOCALTECH
-  ./scripts/config --file .config --disable STMMAC_UIO
-  ./scripts/config --file .config --set-val RK_CMA_PROCFS y
-  ./scripts/config --file .config --set-val DMABUF_HEAPS_ROCKCHIP_CMA_HEAP y
-  ./scripts/config --file .config --set-val NETFILTER_XT_TARGET_SECMARK y
-  ./scripts/config --file .config --set-val DMABUF_HEAPS_SRAM y
-  ./scripts/config --file .config --set-val COMEDI_PCMAD y
-  ./scripts/config --file .config --set-val BCMA y
-  ./scripts/config --file .config --set-val TEST_MIN_HEAP y
-  ./scripts/config --file .config --set-val INPUT_CMA3000 y
-  ./scripts/config --file .config --set-val USB_HCD_BCMA y
-  ./scripts/config --file .config --set-val INPUT_CMA3000_I2C y
-  ./scripts/config --file .config --set-val NETFILTER_XT_TARGET_CONNSECMARK y
-  ./scripts/config --file .config --set-val DMABUF_HEAPS y
-  ./scripts/config --file .config --set-val RK_DMABUF_HEAPS y
-  ./scripts/config --file .config --set-val RK_DMABUF_HEAPS y_CMA
-  ./scripts/config --file .config --disable MALI400
-  ./scripts/config --file .config --disable CLK_REGMAP
-  ./scripts/config --file .config --disable MESON_CLK_REGMAP
-  ./scripts/config --file .config --disable VIDEO_AR0822
-  ./scripts/config --file .config --disable AD5592R
-  ./scripts/config --file .config --disable ADXL313
-  ./scripts/config --file .config --disable AD_SIGMA_DELTA
-  ./scripts/config --file .config --disable BATTERY_CW2017
-  ./scripts/config --file .config --disable BATTERY_UG3105
-  ./scripts/config --file .config --disable BT_HCIBLUECARD
-  ./scripts/config --file .config --disable BT_HCIBT3C
-  ./scripts/config --file .config --disable BT_HCIUART_3WIRE
-  ./scripts/config --file .config --disable BT_HCIUART_BCSP
-  ./scripts/config --file .config --disable BT_QCA
-  ./scripts/config --file .config --disable BT_QCOMSMD
-  ./scripts/config --file .config --disable CHARGER_RK818
-  ./scripts/config --file .config --disable CHARGER_SC8551
-  ./scripts/config --file .config --disable CHARGER_SGM41542
-  ./scripts/config --file .config --disable CHARGER_SMB347
-  ./scripts/config --file .config --disable CHARGER_SURFACE
-  ./scripts/config --file .config --disable COMEDI_ADV_PCI1710
-  ./scripts/config --file .config --disable COMEDI_ADV_PCI_DIO
-  ./scripts/config --file .config --disable CYPRESS_FIRMWARE
-  ./scripts/config --file .config --disable DVB_USB_A800
-  ./scripts/config --file .config --disable DVB_USB_DIB3000MC
-  ./scripts/config --file .config --disable DVB_USB_DIBUSB_MC
-  ./scripts/config --file .config --disable FB_TFT_ILI9341
-  ./scripts/config --file .config --disable FPGA_DFL_FME_REGION
-  ./scripts/config --file .config --disable IIO_TRIGGER
-  ./scripts/config --file .config --disable INPUT_PM8941_PWRKEY
-  ./scripts/config --file .config --disable INPUT_PM8XXX_VIBRATOR
-  ./scripts/config --file .config --disable INPUT_TOUCHSCREEN
-  ./scripts/config --file .config --disable JOYSTICK_GF2K
-  ./scripts/config --file .config --disable JOYSTICK_GRIP
-  ./scripts/config --file .config --disable JOYSTICK_GRIP_MP
-  ./scripts/config --file .config --disable JOYSTICK_GUILLEMOT
-  ./scripts/config --file .config --disable JOYSTICK_IFORCE_232
-  ./scripts/config --file .config --disable JOYSTICK_IFORCE_USB
-  ./scripts/config --file .config --disable JOYSTICK_INTERACT
-  ./scripts/config --file .config --disable KEYBOARD_ADP5589
-  ./scripts/config --file .config --disable KEYBOARD_BCM
-  ./scripts/config --file .config --disable KEYBOARD_CAP11XX
-  ./scripts/config --file .config --disable KEYBOARD_CROS_EC
-  ./scripts/config --file .config --disable KEYBOARD_OPENCORES
-  ./scripts/config --file .config --disable KEYBOARD_PINEPHONE
-  ./scripts/config --file .config --disable KEYBOARD_QT1050
-  ./scripts/config --file .config --disable KEYBOARD_QT2160
-  ./scripts/config --file .config --disable NVMEM_ROCKCHIP_SECURE_OTP
-  ./scripts/config --file .config --disable NVMEM_ROCKCHIP_SEC_OTP
-  ./scripts/config --file .config --disable NVMEM_SC27XX_EFUSE
-  ./scripts/config --file .config --disable OF_UNITTEST
-  ./scripts/config --file .config --disable POWER_RESET_QCOM_PON
-  ./scripts/config --file .config --disable RK_FLASH
-  ./scripts/config --file .config --disable RK_NAND
-  ./scripts/config --file .config --disable ROCKCHIP_SARADC
-  ./scripts/config --file .config --disable INPUT_SENSORS
-  ./scripts/config --file .config --disable MFD_DISPLAY_SERDES
-  ./scripts/config --file .config --disable SENSORS_INTEL_M10_BMC_HWMON
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_APOLLO
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_DECEXT
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_DECTLK
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_LTLK
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_SOFT
-  ./scripts/config --file .config --disable TOUCHSCREEN_GT9XX
-  ./scripts/config --file .config --disable TOUCHSCREEN_PARADE_I2C
-  ./scripts/config --file .config --disable TOUCHSCREEN_PARADE_LOADER
-  ./scripts/config --file .config --disable TOUCHSCREEN_PIXCIR
-  ./scripts/config --file .config --disable TOUCHSCREEN_RM_TS
-  ./scripts/config --file .config --disable TOUCHSCREEN_S6SY761
-  ./scripts/config --file .config --disable TOUCHSCREEN_SILEAD
-  ./scripts/config --file .config --disable TOUCHSCREEN_TSC2005
-  ./scripts/config --file .config --disable TOUCHSCREEN_TSC2007_IIO
-  ./scripts/config --file .config --disable TOUCHSCREEN_WACOM_W8001
-  ./scripts/config --file .config --disable USB_GL860
-  ./scripts/config --file .config --disable USB_GSPCA_JL2005BCD
-  ./scripts/config --file .config --disable USB_GSPCA_KINECT
-  ./scripts/config --file .config --disable USB_GSPCA_KONICA
-  ./scripts/config --file .config --disable USB_GSPCA_OV534
-  ./scripts/config --file .config --disable VIDEOBUF2_DMA_SG
-  ./scripts/config --file .config --disable VIDEO_AR2020
-  ./scripts/config --file .config --disable VIDEO_AW36518
-  ./scripts/config --file .config --disable VIDEO_CX88_ALSA
-  ./scripts/config --file .config --disable VIDEO_CX88_BLACKBIRD
-  ./scripts/config --file .config --disable VIDEO_GC05A2
-  ./scripts/config --file .config --disable VIDEO_GC08A3
-  ./scripts/config --file .config --disable VIDEO_MAX96712
-  ./scripts/config --file .config --disable VIDEO_MAX96714
-  ./scripts/config --file .config --disable VIDEO_MAX96722
-  ./scripts/config --file .config --disable VIDEO_MAX96756
-  ./scripts/config --file .config --disable VIDEO_MEDIATEK_MDP3
-  ./scripts/config --file .config --disable VIDEO_MIS2031
-  ./scripts/config --file .config --disable VIDEO_MIS4001
-  ./scripts/config --file .config --disable VIDEO_OG01A10
-  ./scripts/config --file .config --disable VIDEO_OG01A1B
-  ./scripts/config --file .config --disable VIDEO_OG02B10
-  ./scripts/config --file .config --disable VIDEO_OS02K10
-  ./scripts/config --file .config --disable VIDEO_OS04D10
-  ./scripts/config --file .config --disable VIDEO_QCOM_CAMSS
-  ./scripts/config --file .config --disable VIDEO_QCOM_VENUS
-  ./scripts/config --file .config --disable VIDEO_RK1608
-  ./scripts/config --file .config --disable VIDEO_ROCKCHIP_ISPP
-  ./scripts/config --file .config --disable VIDEO_ROCKCHIP_PREISP
-  ./scripts/config --file .config --disable VIDEO_SC1346
-  ./scripts/config --file .config --disable VIDEO_SC223A
-  ./scripts/config --file .config --disable VIDEO_SC2355
-  ./scripts/config --file .config --disable VIDEO_SC301IOT
-  ./scripts/config --file .config --disable VIDEO_SC3336
-  ./scripts/config --file .config --disable VIDEO_SC3336P
-  ./scripts/config --file .config --disable VIDEO_SC3338
-  ./scripts/config --file .config --disable VIDEO_SC430CS
-  ./scripts/config --file .config --disable VIDEO_SC4336
-  ./scripts/config --file .config --disable VIDEO_SC4336P
-  ./scripts/config --file .config --disable VIDEO_SC450AI
-  ./scripts/config --file .config --disable VIDEO_SC5336
-  ./scripts/config --file .config --disable VIDEO_SC830AI
-  ./scripts/config --file .config --disable VIDEO_SC831AI
-  ./scripts/config --file .config --disable VIDEO_SC850SL
-  ./scripts/config --file .config --disable VIDEO_SUN6I_MIPI_CSI2
-  ./scripts/config --file .config --disable ROCKCHIP_SARADC
-  ./scripts/config --file .config --disable INPUT_SENSORS
-  ./scripts/config --file .config --disable MFD_DISPLAY_SERDES
-  ./scripts/config --file .config --set-val IIO y
-
-  ./scripts/config --file .config --disable TOUCHSCREEN_CYPRESS_CYTTSP5
-  ./scripts/config --file .config --disable TOUCHSCREEN_FOCALTECH
-  ./scripts/config --file .config --disable TOUCHSCREEN_CYPRESS_CYTTSP5
-  ./scripts/config --file .config --disable TOUCHSCREEN_FOCALTECH
-  ./scripts/config --file .config --disable STMMAC_UIO
-  ./scripts/config --file .config --set-val RK_CMA_PROCFS y
-  ./scripts/config --file .config --set-val DMABUF_HEAPS_ROCKCHIP_CMA_HEAP y
-  ./scripts/config --file .config --set-val NETFILTER_XT_TARGET_SECMARK y
-  ./scripts/config --file .config --set-val DMABUF_HEAPS_SRAM y
-  ./scripts/config --file .config --set-val COMEDI_PCMAD y
-  ./scripts/config --file .config --set-val BCMA y
-  ./scripts/config --file .config --set-val TEST_MIN_HEAP y
-  ./scripts/config --file .config --set-val INPUT_CMA3000 y
-  ./scripts/config --file .config --set-val USB_HCD_BCMA y
-  ./scripts/config --file .config --set-val INPUT_CMA3000_I2C y
-  ./scripts/config --file .config --set-val NETFILTER_XT_TARGET_CONNSECMARK y
-  ./scripts/config --file .config --set-val DMABUF_HEAPS y
-  ./scripts/config --file .config --set-val RK_DMABUF_HEAPS y
-  ./scripts/config --file .config --set-val RK_DMABUF_HEAPS y_CMA_ENABLE_TRACE
-  ./scripts/config --file .config --disable ANDROID
-  ./scripts/config --file .config --disable COMPILE_TEST
-  ./scripts/config --file .config --disable DEBUG_INFO
-  ./scripts/config --file .config --disable DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT
-  ./scripts/config --file .config --disable WERROR
-  ./scripts/config --file .config --disable ROCKCHIP_MINIDUMP
-  ./scripts/config --file .config --disable DRM_ROCKCHIP_VVOP
-  ./scripts/config --file .config --disable MALI_KUTF
-  ./scripts/config --file .config --disable MALI_MIDGARD
-  ./scripts/config --file .config --disable MALI400
-  ./scripts/config --file .config --disable CLK_REGMAP
-  ./scripts/config --file .config --disable MESON_CLK_REGMAP
-  ./scripts/config --file .config --disable VIDEO_AR0822
-  ./scripts/config --file .config --disable AD5592R
-  ./scripts/config --file .config --disable ADXL313
-  ./scripts/config --file .config --disable AD_SIGMA_DELTA
-  ./scripts/config --file .config --disable BATTERY_CW2017
-  ./scripts/config --file .config --disable BATTERY_UG3105
-  ./scripts/config --file .config --disable BT_HCIBLUECARD
-  ./scripts/config --file .config --disable BT_HCIBT3C
-  ./scripts/config --file .config --disable BT_HCIUART_3WIRE
-  ./scripts/config --file .config --disable BT_HCIUART_BCSP
-  ./scripts/config --file .config --disable BT_QCA
-  ./scripts/config --file .config --disable BT_QCOMSMD
-  ./scripts/config --file .config --disable CHARGER_RK818
-  ./scripts/config --file .config --disable CHARGER_SC8551
-  ./scripts/config --file .config --disable CHARGER_SGM41542
-  ./scripts/config --file .config --disable CHARGER_SMB347
-  ./scripts/config --file .config --disable CHARGER_SURFACE
-  ./scripts/config --file .config --disable COMEDI_ADV_PCI1710
-  ./scripts/config --file .config --disable COMEDI_ADV_PCI_DIO
-  ./scripts/config --file .config --disable CYPRESS_FIRMWARE
-  ./scripts/config --file .config --disable DVB_USB_A800
-  ./scripts/config --file .config --disable DVB_USB_DIB3000MC
-  ./scripts/config --file .config --disable DVB_USB_DIBUSB_MC
-  ./scripts/config --file .config --disable FB_TFT_ILI9341
-  ./scripts/config --file .config --disable FPGA_DFL_FME_REGION
-  ./scripts/config --file .config --disable IIO_TRIGGER
-  ./scripts/config --file .config --disable INPUT_PM8941_PWRKEY
-  ./scripts/config --file .config --disable INPUT_PM8XXX_VIBRATOR
-  ./scripts/config --file .config --disable INPUT_TOUCHSCREEN
-  ./scripts/config --file .config --disable JOYSTICK_GF2K
-  ./scripts/config --file .config --disable JOYSTICK_GRIP
-  ./scripts/config --file .config --disable JOYSTICK_GRIP_MP
-  ./scripts/config --file .config --disable JOYSTICK_GUILLEMOT
-  ./scripts/config --file .config --disable JOYSTICK_IFORCE_232
-  ./scripts/config --file .config --disable JOYSTICK_IFORCE_USB
-  ./scripts/config --file .config --disable JOYSTICK_INTERACT
-  ./scripts/config --file .config --disable KEYBOARD_ADP5589
-  ./scripts/config --file .config --disable KEYBOARD_BCM
-  ./scripts/config --file .config --disable KEYBOARD_CAP11XX
-  ./scripts/config --file .config --disable KEYBOARD_CROS_EC
-  ./scripts/config --file .config --disable KEYBOARD_OPENCORES
-  ./scripts/config --file .config --disable KEYBOARD_PINEPHONE
-  ./scripts/config --file .config --disable KEYBOARD_QT1050
-  ./scripts/config --file .config --disable KEYBOARD_QT2160
-  ./scripts/config --file .config --disable NVMEM_ROCKCHIP_SECURE_OTP
-  ./scripts/config --file .config --disable NVMEM_ROCKCHIP_SEC_OTP
-  ./scripts/config --file .config --disable NVMEM_SC27XX_EFUSE
-  ./scripts/config --file .config --disable OF_UNITTEST
-  ./scripts/config --file .config --disable POWER_RESET_QCOM_PON
-  ./scripts/config --file .config --disable RK_FLASH
-  ./scripts/config --file .config --disable RK_NAND
-  ./scripts/config --file .config --disable ROCKCHIP_SARADC
-  ./scripts/config --file .config --disable INPUT_SENSORS
-  ./scripts/config --file .config --disable MFD_DISPLAY_SERDES
-  ./scripts/config --file .config --disable SENSORS_INTEL_M10_BMC_HWMON
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_APOLLO
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_DECEXT
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_DECTLK
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_LTLK
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_SOFT
-  ./scripts/config --file .config --disable TOUCHSCREEN_GT9XX
-  ./scripts/config --file .config --disable TOUCHSCREEN_PARADE_I2C
-  ./scripts/config --file .config --disable TOUCHSCREEN_PARADE_LOADER
-  ./scripts/config --file .config --disable TOUCHSCREEN_PIXCIR
-  ./scripts/config --file .config --disable TOUCHSCREEN_RM_TS
-  ./scripts/config --file .config --disable TOUCHSCREEN_S6SY761
-  ./scripts/config --file .config --disable TOUCHSCREEN_SILEAD
-  ./scripts/config --file .config --disable TOUCHSCREEN_TSC2005
-  ./scripts/config --file .config --disable TOUCHSCREEN_TSC2007_IIO
-  ./scripts/config --file .config --disable TOUCHSCREEN_WACOM_W8001
-  ./scripts/config --file .config --disable USB_GL860
-  ./scripts/config --file .config --disable USB_GSPCA_JL2005BCD
-  ./scripts/config --file .config --disable USB_GSPCA_KINECT
-  ./scripts/config --file .config --disable USB_GSPCA_KONICA
-  ./scripts/config --file .config --disable USB_GSPCA_OV534
-  ./scripts/config --file .config --disable VIDEOBUF2_DMA_SG
-  ./scripts/config --file .config --disable VIDEO_AR2020
-  ./scripts/config --file .config --disable VIDEO_AW36518
-  ./scripts/config --file .config --disable VIDEO_CX88_ALSA
-  ./scripts/config --file .config --disable VIDEO_CX88_BLACKBIRD
-  ./scripts/config --file .config --disable VIDEO_GC05A2
-  ./scripts/config --file .config --disable VIDEO_GC08A3
-  ./scripts/config --file .config --disable VIDEO_MAX96712
-  ./scripts/config --file .config --disable VIDEO_MAX96714
-  ./scripts/config --file .config --disable VIDEO_MAX96722
-  ./scripts/config --file .config --disable VIDEO_MAX96756
-  ./scripts/config --file .config --disable VIDEO_MEDIATEK_MDP3
-  ./scripts/config --file .config --disable VIDEO_MIS2031
-  ./scripts/config --file .config --disable VIDEO_MIS4001
-  ./scripts/config --file .config --disable VIDEO_OG01A10
-  ./scripts/config --file .config --disable VIDEO_OG01A1B
-  ./scripts/config --file .config --disable VIDEO_OG02B10
-  ./scripts/config --file .config --disable VIDEO_OS02K10
-  ./scripts/config --file .config --disable VIDEO_OS04D10
-  ./scripts/config --file .config --disable VIDEO_QCOM_CAMSS
-  ./scripts/config --file .config --disable VIDEO_QCOM_VENUS
-  ./scripts/config --file .config --disable VIDEO_RK1608
-  ./scripts/config --file .config --disable VIDEO_ROCKCHIP_ISPP
-  ./scripts/config --file .config --disable VIDEO_ROCKCHIP_PREISP
-  ./scripts/config --file .config --disable VIDEO_SC1346
-  ./scripts/config --file .config --disable VIDEO_SC223A
-  ./scripts/config --file .config --disable VIDEO_SC2355
-  ./scripts/config --file .config --disable VIDEO_SC301IOT
-  ./scripts/config --file .config --disable VIDEO_SC3336
-  ./scripts/config --file .config --disable VIDEO_SC3336P
-  ./scripts/config --file .config --disable VIDEO_SC3338
-  ./scripts/config --file .config --disable VIDEO_SC430CS
-  ./scripts/config --file .config --disable VIDEO_SC4336
-  ./scripts/config --file .config --disable VIDEO_SC4336P
-  ./scripts/config --file .config --disable VIDEO_SC450AI
-  ./scripts/config --file .config --disable VIDEO_SC5336
-  ./scripts/config --file .config --disable VIDEO_SC830AI
-  ./scripts/config --file .config --disable VIDEO_SC831AI
-  ./scripts/config --file .config --disable VIDEO_SC850SL
-  ./scripts/config --file .config --disable VIDEO_SUN6I_MIPI_CSI2
-  ./scripts/config --file .config --disable ROCKCHIP_SARADC
-  ./scripts/config --file .config --disable INPUT_SENSORS
-  ./scripts/config --file .config --disable MFD_DISPLAY_SERDES
-  ./scripts/config --file .config --set-val IIO y
-
-  ./scripts/config --file .config --disable TOUCHSCREEN_CYPRESS_CYTTSP5
-  ./scripts/config --file .config --disable TOUCHSCREEN_FOCALTECH
-  ./scripts/config --file .config --disable TOUCHSCREEN_CYPRESS_CYTTSP5
-  ./scripts/config --file .config --disable TOUCHSCREEN_FOCALTECH
-  ./scripts/config --file .config --disable STMMAC_UIO
-  ./scripts/config --file .config --set-val RK_CMA_PROCFS y
-  ./scripts/config --file .config --set-val DMABUF_HEAPS_ROCKCHIP_CMA_HEAP y
-  ./scripts/config --file .config --set-val NETFILTER_XT_TARGET_SECMARK y
-  ./scripts/config --file .config --set-val DMABUF_HEAPS_SRAM y
-  ./scripts/config --file .config --set-val COMEDI_PCMAD y
-  ./scripts/config --file .config --set-val BCMA y
-  ./scripts/config --file .config --set-val TEST_MIN_HEAP y
-  ./scripts/config --file .config --set-val INPUT_CMA3000 y
-  ./scripts/config --file .config --set-val USB_HCD_BCMA y
-  ./scripts/config --file .config --set-val INPUT_CMA3000_I2C y
-  ./scripts/config --file .config --set-val NETFILTER_XT_TARGET_CONNSECMARK y
-  ./scripts/config --file .config --set-val DMABUF_HEAPS y
-  ./scripts/config --file .config --set-val RK_DMABUF_HEAPS y
-  ./scripts/config --file .config --set-val RK_DMABUF_HEAPS y_CMA
-  ./scripts/config --file .config --disable MALI400
-  ./scripts/config --file .config --disable CLK_REGMAP
-  ./scripts/config --file .config --disable MESON_CLK_REGMAP
-  ./scripts/config --file .config --disable VIDEO_AR0822
-  ./scripts/config --file .config --disable AD5592R
-  ./scripts/config --file .config --disable ADXL313
-  ./scripts/config --file .config --disable AD_SIGMA_DELTA
-  ./scripts/config --file .config --disable BATTERY_CW2017
-  ./scripts/config --file .config --disable BATTERY_UG3105
-  ./scripts/config --file .config --disable BT_HCIBLUECARD
-  ./scripts/config --file .config --disable BT_HCIBT3C
-  ./scripts/config --file .config --disable BT_HCIUART_3WIRE
-  ./scripts/config --file .config --disable BT_HCIUART_BCSP
-  ./scripts/config --file .config --disable BT_QCA
-  ./scripts/config --file .config --disable BT_QCOMSMD
-  ./scripts/config --file .config --disable CHARGER_RK818
-  ./scripts/config --file .config --disable CHARGER_SC8551
-  ./scripts/config --file .config --disable CHARGER_SGM41542
-  ./scripts/config --file .config --disable CHARGER_SMB347
-  ./scripts/config --file .config --disable CHARGER_SURFACE
-  ./scripts/config --file .config --disable COMEDI_ADV_PCI1710
-  ./scripts/config --file .config --disable COMEDI_ADV_PCI_DIO
-  ./scripts/config --file .config --disable CYPRESS_FIRMWARE
-  ./scripts/config --file .config --disable DVB_USB_A800
-  ./scripts/config --file .config --disable DVB_USB_DIB3000MC
-  ./scripts/config --file .config --disable DVB_USB_DIBUSB_MC
-  ./scripts/config --file .config --disable FB_TFT_ILI9341
-  ./scripts/config --file .config --disable FPGA_DFL_FME_REGION
-  ./scripts/config --file .config --disable IIO_TRIGGER
-  ./scripts/config --file .config --disable INPUT_PM8941_PWRKEY
-  ./scripts/config --file .config --disable INPUT_PM8XXX_VIBRATOR
-  ./scripts/config --file .config --disable INPUT_TOUCHSCREEN
-  ./scripts/config --file .config --disable JOYSTICK_GF2K
-  ./scripts/config --file .config --disable JOYSTICK_GRIP
-  ./scripts/config --file .config --disable JOYSTICK_GRIP_MP
-  ./scripts/config --file .config --disable JOYSTICK_GUILLEMOT
-  ./scripts/config --file .config --disable JOYSTICK_IFORCE_232
-  ./scripts/config --file .config --disable JOYSTICK_IFORCE_USB
-  ./scripts/config --file .config --disable JOYSTICK_INTERACT
-  ./scripts/config --file .config --disable KEYBOARD_ADP5589
-  ./scripts/config --file .config --disable KEYBOARD_BCM
-  ./scripts/config --file .config --disable KEYBOARD_CAP11XX
-  ./scripts/config --file .config --disable KEYBOARD_CROS_EC
-  ./scripts/config --file .config --disable KEYBOARD_OPENCORES
-  ./scripts/config --file .config --disable KEYBOARD_PINEPHONE
-  ./scripts/config --file .config --disable KEYBOARD_QT1050
-  ./scripts/config --file .config --disable KEYBOARD_QT2160
-  ./scripts/config --file .config --disable NVMEM_ROCKCHIP_SECURE_OTP
-  ./scripts/config --file .config --disable NVMEM_ROCKCHIP_SEC_OTP
-  ./scripts/config --file .config --disable NVMEM_SC27XX_EFUSE
-  ./scripts/config --file .config --disable OF_UNITTEST
-  ./scripts/config --file .config --disable POWER_RESET_QCOM_PON
-  ./scripts/config --file .config --disable RK_FLASH
-  ./scripts/config --file .config --disable RK_NAND
-  ./scripts/config --file .config --disable ROCKCHIP_SARADC
-  ./scripts/config --file .config --disable INPUT_SENSORS
-  ./scripts/config --file .config --disable MFD_DISPLAY_SERDES
-  ./scripts/config --file .config --disable SENSORS_INTEL_M10_BMC_HWMON
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_APOLLO
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_DECEXT
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_DECTLK
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_LTLK
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_SOFT
-  ./scripts/config --file .config --disable TOUCHSCREEN_GT9XX
-  ./scripts/config --file .config --disable TOUCHSCREEN_PARADE_I2C
-  ./scripts/config --file .config --disable TOUCHSCREEN_PARADE_LOADER
-  ./scripts/config --file .config --disable TOUCHSCREEN_PIXCIR
-  ./scripts/config --file .config --disable TOUCHSCREEN_RM_TS
-  ./scripts/config --file .config --disable TOUCHSCREEN_S6SY761
-  ./scripts/config --file .config --disable TOUCHSCREEN_SILEAD
-  ./scripts/config --file .config --disable TOUCHSCREEN_TSC2005
-  ./scripts/config --file .config --disable TOUCHSCREEN_TSC2007_IIO
-  ./scripts/config --file .config --disable TOUCHSCREEN_WACOM_W8001
-  ./scripts/config --file .config --disable USB_GL860
-  ./scripts/config --file .config --disable USB_GSPCA_JL2005BCD
-  ./scripts/config --file .config --disable USB_GSPCA_KINECT
-  ./scripts/config --file .config --disable USB_GSPCA_KONICA
-  ./scripts/config --file .config --disable USB_GSPCA_OV534
-  ./scripts/config --file .config --disable VIDEOBUF2_DMA_SG
-  ./scripts/config --file .config --disable VIDEO_AR2020
-  ./scripts/config --file .config --disable VIDEO_AW36518
-  ./scripts/config --file .config --disable VIDEO_CX88_ALSA
-  ./scripts/config --file .config --disable VIDEO_CX88_BLACKBIRD
-  ./scripts/config --file .config --disable VIDEO_GC05A2
-  ./scripts/config --file .config --disable VIDEO_GC08A3
-  ./scripts/config --file .config --disable VIDEO_MAX96712
-  ./scripts/config --file .config --disable VIDEO_MAX96714
-  ./scripts/config --file .config --disable VIDEO_MAX96722
-  ./scripts/config --file .config --disable VIDEO_MAX96756
-  ./scripts/config --file .config --disable VIDEO_MEDIATEK_MDP3
-  ./scripts/config --file .config --disable VIDEO_MIS2031
-  ./scripts/config --file .config --disable VIDEO_MIS4001
-  ./scripts/config --file .config --disable VIDEO_OG01A10
-  ./scripts/config --file .config --disable VIDEO_OG01A1B
-  ./scripts/config --file .config --disable VIDEO_OG02B10
-  ./scripts/config --file .config --disable VIDEO_OS02K10
-  ./scripts/config --file .config --disable VIDEO_OS04D10
-  ./scripts/config --file .config --disable VIDEO_QCOM_CAMSS
-  ./scripts/config --file .config --disable VIDEO_QCOM_VENUS
-  ./scripts/config --file .config --disable VIDEO_RK1608
-  ./scripts/config --file .config --disable VIDEO_ROCKCHIP_ISPP
-  ./scripts/config --file .config --disable VIDEO_ROCKCHIP_PREISP
-  ./scripts/config --file .config --disable VIDEO_SC1346
-  ./scripts/config --file .config --disable VIDEO_SC223A
-  ./scripts/config --file .config --disable VIDEO_SC2355
-  ./scripts/config --file .config --disable VIDEO_SC301IOT
-  ./scripts/config --file .config --disable VIDEO_SC3336
-  ./scripts/config --file .config --disable VIDEO_SC3336P
-  ./scripts/config --file .config --disable VIDEO_SC3338
-  ./scripts/config --file .config --disable VIDEO_SC430CS
-  ./scripts/config --file .config --disable VIDEO_SC4336
-  ./scripts/config --file .config --disable VIDEO_SC4336P
-  ./scripts/config --file .config --disable VIDEO_SC450AI
-  ./scripts/config --file .config --disable VIDEO_SC5336
-  ./scripts/config --file .config --disable VIDEO_SC830AI
-  ./scripts/config --file .config --disable VIDEO_SC831AI
-  ./scripts/config --file .config --disable VIDEO_SC850SL
-  ./scripts/config --file .config --disable VIDEO_SUN6I_MIPI_CSI2
-  ./scripts/config --file .config --disable ROCKCHIP_SARADC
-  ./scripts/config --file .config --disable INPUT_SENSORS
-  ./scripts/config --file .config --disable MFD_DISPLAY_SERDES
-  ./scripts/config --file .config --set-val IIO y
-
-  ./scripts/config --file .config --disable TOUCHSCREEN_CYPRESS_CYTTSP5
-  ./scripts/config --file .config --disable TOUCHSCREEN_FOCALTECH
-  ./scripts/config --file .config --disable TOUCHSCREEN_CYPRESS_CYTTSP5
-  ./scripts/config --file .config --disable TOUCHSCREEN_FOCALTECH
-  ./scripts/config --file .config --disable STMMAC_UIO
-  ./scripts/config --file .config --set-val RK_CMA_PROCFS y
-  ./scripts/config --file .config --set-val DMABUF_HEAPS_ROCKCHIP_CMA_HEAP y
-  ./scripts/config --file .config --set-val NETFILTER_XT_TARGET_SECMARK y
-  ./scripts/config --file .config --set-val DMABUF_HEAPS_SRAM y
-  ./scripts/config --file .config --set-val COMEDI_PCMAD y
-  ./scripts/config --file .config --set-val BCMA y
-  ./scripts/config --file .config --set-val TEST_MIN_HEAP y
-  ./scripts/config --file .config --set-val INPUT_CMA3000 y
-  ./scripts/config --file .config --set-val USB_HCD_BCMA y
-  ./scripts/config --file .config --set-val INPUT_CMA3000_I2C y
-  ./scripts/config --file .config --set-val NETFILTER_XT_TARGET_CONNSECMARK y
-  ./scripts/config --file .config --set-val DMABUF_HEAPS y
-  ./scripts/config --file .config --set-val RK_DMABUF_HEAPS y
-  ./scripts/config --file .config --set-val RK_DMABUF_HEAPS y_CMA
-  ./scripts/config --file .config --disable MALI_PLATFORM_DEVICETREE
-  ./scripts/config --file .config --disable MALI_BACKEND_FAKE
-  ./scripts/config --file .config --disable MALI_MIDGARD
-  ./scripts/config --file .config --disable MALI400
-  ./scripts/config --file .config --disable CLK_REGMAP
-  ./scripts/config --file .config --disable MESON_CLK_REGMAP
-  ./scripts/config --file .config --disable VIDEO_AR0822
-  ./scripts/config --file .config --disable AD5592R
-  ./scripts/config --file .config --disable ADXL313
-  ./scripts/config --file .config --disable AD_SIGMA_DELTA
-  ./scripts/config --file .config --disable BATTERY_CW2017
-  ./scripts/config --file .config --disable BATTERY_UG3105
-  ./scripts/config --file .config --disable BT_HCIBLUECARD
-  ./scripts/config --file .config --disable BT_HCIBT3C
-  ./scripts/config --file .config --disable BT_HCIUART_3WIRE
-  ./scripts/config --file .config --disable BT_HCIUART_BCSP
-  ./scripts/config --file .config --disable BT_QCA
-  ./scripts/config --file .config --disable BT_QCOMSMD
-  ./scripts/config --file .config --disable CHARGER_RK818
-  ./scripts/config --file .config --disable CHARGER_SC8551
-  ./scripts/config --file .config --disable CHARGER_SGM41542
-  ./scripts/config --file .config --disable CHARGER_SMB347
-  ./scripts/config --file .config --disable CHARGER_SURFACE
-  ./scripts/config --file .config --disable COMEDI_ADV_PCI1710
-  ./scripts/config --file .config --disable COMEDI_ADV_PCI_DIO
-  ./scripts/config --file .config --disable CYPRESS_FIRMWARE
-  ./scripts/config --file .config --disable DVB_USB_A800
-  ./scripts/config --file .config --disable DVB_USB_DIB3000MC
-  ./scripts/config --file .config --disable DVB_USB_DIBUSB_MC
-  ./scripts/config --file .config --disable FB_TFT_ILI9341
-  ./scripts/config --file .config --disable FPGA_DFL_FME_REGION
-  ./scripts/config --file .config --disable IIO_TRIGGER
-  ./scripts/config --file .config --disable INPUT_PM8941_PWRKEY
-  ./scripts/config --file .config --disable INPUT_PM8XXX_VIBRATOR
-  ./scripts/config --file .config --disable INPUT_TOUCHSCREEN
-  ./scripts/config --file .config --disable JOYSTICK_GF2K
-  ./scripts/config --file .config --disable JOYSTICK_GRIP
-  ./scripts/config --file .config --disable JOYSTICK_GRIP_MP
-  ./scripts/config --file .config --disable JOYSTICK_GUILLEMOT
-  ./scripts/config --file .config --disable JOYSTICK_IFORCE_232
-  ./scripts/config --file .config --disable JOYSTICK_IFORCE_USB
-  ./scripts/config --file .config --disable JOYSTICK_INTERACT
-  ./scripts/config --file .config --disable KEYBOARD_ADP5589
-  ./scripts/config --file .config --disable KEYBOARD_BCM
-  ./scripts/config --file .config --disable KEYBOARD_CAP11XX
-  ./scripts/config --file .config --disable KEYBOARD_CROS_EC
-  ./scripts/config --file .config --disable KEYBOARD_OPENCORES
-  ./scripts/config --file .config --disable KEYBOARD_PINEPHONE
-  ./scripts/config --file .config --disable KEYBOARD_QT1050
-  ./scripts/config --file .config --disable KEYBOARD_QT2160
-  ./scripts/config --file .config --disable NVMEM_ROCKCHIP_SECURE_OTP
-  ./scripts/config --file .config --disable NVMEM_ROCKCHIP_SEC_OTP
-  ./scripts/config --file .config --disable NVMEM_SC27XX_EFUSE
-  ./scripts/config --file .config --disable OF_UNITTEST
-  ./scripts/config --file .config --disable POWER_RESET_QCOM_PON
-  ./scripts/config --file .config --disable RK_FLASH
-  ./scripts/config --file .config --disable RK_NAND
-  ./scripts/config --file .config --disable ROCKCHIP_SARADC
-  ./scripts/config --file .config --disable INPUT_SENSORS
-  ./scripts/config --file .config --disable MFD_DISPLAY_SERDES
-  ./scripts/config --file .config --disable SENSORS_INTEL_M10_BMC_HWMON
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_APOLLO
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_DECEXT
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_DECTLK
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_LTLK
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_SOFT
-  ./scripts/config --file .config --disable TOUCHSCREEN_GT9XX
-  ./scripts/config --file .config --disable TOUCHSCREEN_PARADE_I2C
-  ./scripts/config --file .config --disable TOUCHSCREEN_PARADE_LOADER
-  ./scripts/config --file .config --disable TOUCHSCREEN_PIXCIR
-  ./scripts/config --file .config --disable TOUCHSCREEN_RM_TS
-  ./scripts/config --file .config --disable TOUCHSCREEN_S6SY761
-  ./scripts/config --file .config --disable TOUCHSCREEN_SILEAD
-  ./scripts/config --file .config --disable TOUCHSCREEN_TSC2005
-  ./scripts/config --file .config --disable TOUCHSCREEN_TSC2007_IIO
-  ./scripts/config --file .config --disable TOUCHSCREEN_WACOM_W8001
-  ./scripts/config --file .config --disable USB_GL860
-  ./scripts/config --file .config --disable USB_GSPCA_JL2005BCD
-  ./scripts/config --file .config --disable USB_GSPCA_KINECT
-  ./scripts/config --file .config --disable USB_GSPCA_KONICA
-  ./scripts/config --file .config --disable USB_GSPCA_OV534
-  ./scripts/config --file .config --disable VIDEOBUF2_DMA_SG
-  ./scripts/config --file .config --disable VIDEO_AR2020
-  ./scripts/config --file .config --disable VIDEO_AW36518
-  ./scripts/config --file .config --disable VIDEO_CX88_ALSA
-  ./scripts/config --file .config --disable VIDEO_CX88_BLACKBIRD
-  ./scripts/config --file .config --disable VIDEO_GC05A2
-  ./scripts/config --file .config --disable VIDEO_GC08A3
-  ./scripts/config --file .config --disable VIDEO_MAX96712
-  ./scripts/config --file .config --disable VIDEO_MAX96714
-  ./scripts/config --file .config --disable VIDEO_MAX96722
-  ./scripts/config --file .config --disable VIDEO_MAX96756
-  ./scripts/config --file .config --disable VIDEO_MEDIATEK_MDP3
-  ./scripts/config --file .config --disable VIDEO_MIS2031
-  ./scripts/config --file .config --disable VIDEO_MIS4001
-  ./scripts/config --file .config --disable VIDEO_OG01A10
-  ./scripts/config --file .config --disable VIDEO_OG01A1B
-  ./scripts/config --file .config --disable VIDEO_OG02B10
-  ./scripts/config --file .config --disable VIDEO_OS02K10
-  ./scripts/config --file .config --disable VIDEO_OS04D10
-  ./scripts/config --file .config --disable VIDEO_QCOM_CAMSS
-  ./scripts/config --file .config --disable VIDEO_QCOM_VENUS
-  ./scripts/config --file .config --disable VIDEO_RK1608
-  ./scripts/config --file .config --disable VIDEO_ROCKCHIP_ISPP
-  ./scripts/config --file .config --disable VIDEO_ROCKCHIP_PREISP
-  ./scripts/config --file .config --disable VIDEO_SC1346
-  ./scripts/config --file .config --disable VIDEO_SC223A
-  ./scripts/config --file .config --disable VIDEO_SC2355
-  ./scripts/config --file .config --disable VIDEO_SC301IOT
-  ./scripts/config --file .config --disable VIDEO_SC3336
-  ./scripts/config --file .config --disable VIDEO_SC3336P
-  ./scripts/config --file .config --disable VIDEO_SC3338
-  ./scripts/config --file .config --disable VIDEO_SC430CS
-  ./scripts/config --file .config --disable VIDEO_SC4336
-  ./scripts/config --file .config --disable VIDEO_SC4336P
-  ./scripts/config --file .config --disable VIDEO_SC450AI
-  ./scripts/config --file .config --disable VIDEO_SC5336
-  ./scripts/config --file .config --disable VIDEO_SC830AI
-  ./scripts/config --file .config --disable VIDEO_SC831AI
-  ./scripts/config --file .config --disable VIDEO_SC850SL
-  ./scripts/config --file .config --disable VIDEO_SUN6I_MIPI_CSI2
-  ./scripts/config --file .config --disable ROCKCHIP_SARADC
-  ./scripts/config --file .config --disable INPUT_SENSORS
-  ./scripts/config --file .config --disable MFD_DISPLAY_SERDES
-  ./scripts/config --file .config --set-val IIO y
-
-  ./scripts/config --file .config --disable TOUCHSCREEN_CYPRESS_CYTTSP5
-  ./scripts/config --file .config --disable TOUCHSCREEN_FOCALTECH
-  ./scripts/config --file .config --disable TOUCHSCREEN_CYPRESS_CYTTSP5
-  ./scripts/config --file .config --disable TOUCHSCREEN_FOCALTECH
-  ./scripts/config --file .config --disable STMMAC_UIO
-  ./scripts/config --file .config --set-val RK_CMA_PROCFS y
-  ./scripts/config --file .config --set-val DMABUF_HEAPS_ROCKCHIP_CMA_HEAP y
-  ./scripts/config --file .config --set-val NETFILTER_XT_TARGET_SECMARK y
-  ./scripts/config --file .config --set-val DMABUF_HEAPS_SRAM y
-  ./scripts/config --file .config --set-val COMEDI_PCMAD y
-  ./scripts/config --file .config --set-val BCMA y
-  ./scripts/config --file .config --set-val TEST_MIN_HEAP y
-  ./scripts/config --file .config --set-val INPUT_CMA3000 y
-  ./scripts/config --file .config --set-val USB_HCD_BCMA y
-  ./scripts/config --file .config --set-val INPUT_CMA3000_I2C y
-  ./scripts/config --file .config --set-val NETFILTER_XT_TARGET_CONNSECMARK y
-  ./scripts/config --file .config --set-val DMABUF_HEAPS y
-  ./scripts/config --file .config --set-val RK_DMABUF_HEAPS y
-  ./scripts/config --file .config --set-val RK_DMABUF_HEAPS y_CMA
-  ./scripts/config --file .config --disable MALI400
-  ./scripts/config --file .config --disable CLK_REGMAP
-  ./scripts/config --file .config --disable MESON_CLK_REGMAP
-  ./scripts/config --file .config --disable VIDEO_AR0822
-  ./scripts/config --file .config --disable AD5592R
-  ./scripts/config --file .config --disable ADXL313
-  ./scripts/config --file .config --disable AD_SIGMA_DELTA
-  ./scripts/config --file .config --disable BATTERY_CW2017
-  ./scripts/config --file .config --disable BATTERY_UG3105
-  ./scripts/config --file .config --disable BT_HCIBLUECARD
-  ./scripts/config --file .config --disable BT_HCIBT3C
-  ./scripts/config --file .config --disable BT_HCIUART_3WIRE
-  ./scripts/config --file .config --disable BT_HCIUART_BCSP
-  ./scripts/config --file .config --disable BT_QCA
-  ./scripts/config --file .config --disable BT_QCOMSMD
-  ./scripts/config --file .config --disable CHARGER_RK818
-  ./scripts/config --file .config --disable CHARGER_SC8551
-  ./scripts/config --file .config --disable CHARGER_SGM41542
-  ./scripts/config --file .config --disable CHARGER_SMB347
-  ./scripts/config --file .config --disable CHARGER_SURFACE
-  ./scripts/config --file .config --disable COMEDI_ADV_PCI1710
-  ./scripts/config --file .config --disable COMEDI_ADV_PCI_DIO
-  ./scripts/config --file .config --disable CYPRESS_FIRMWARE
-  ./scripts/config --file .config --disable DVB_USB_A800
-  ./scripts/config --file .config --disable DVB_USB_DIB3000MC
-  ./scripts/config --file .config --disable DVB_USB_DIBUSB_MC
-  ./scripts/config --file .config --disable FB_TFT_ILI9341
-  ./scripts/config --file .config --disable FPGA_DFL_FME_REGION
-  ./scripts/config --file .config --disable IIO_TRIGGER
-  ./scripts/config --file .config --disable INPUT_PM8941_PWRKEY
-  ./scripts/config --file .config --disable INPUT_PM8XXX_VIBRATOR
-  ./scripts/config --file .config --disable INPUT_TOUCHSCREEN
-  ./scripts/config --file .config --disable JOYSTICK_GF2K
-  ./scripts/config --file .config --disable JOYSTICK_GRIP
-  ./scripts/config --file .config --disable JOYSTICK_GRIP_MP
-  ./scripts/config --file .config --disable JOYSTICK_GUILLEMOT
-  ./scripts/config --file .config --disable JOYSTICK_IFORCE_232
-  ./scripts/config --file .config --disable JOYSTICK_IFORCE_USB
-  ./scripts/config --file .config --disable JOYSTICK_INTERACT
-  ./scripts/config --file .config --disable KEYBOARD_ADP5589
-  ./scripts/config --file .config --disable KEYBOARD_BCM
-  ./scripts/config --file .config --disable KEYBOARD_CAP11XX
-  ./scripts/config --file .config --disable KEYBOARD_CROS_EC
-  ./scripts/config --file .config --disable KEYBOARD_OPENCORES
-  ./scripts/config --file .config --disable KEYBOARD_PINEPHONE
-  ./scripts/config --file .config --disable KEYBOARD_QT1050
-  ./scripts/config --file .config --disable KEYBOARD_QT2160
-  ./scripts/config --file .config --disable NVMEM_ROCKCHIP_SECURE_OTP
-  ./scripts/config --file .config --disable NVMEM_ROCKCHIP_SEC_OTP
-  ./scripts/config --file .config --disable NVMEM_SC27XX_EFUSE
-  ./scripts/config --file .config --disable OF_UNITTEST
-  ./scripts/config --file .config --disable POWER_RESET_QCOM_PON
-  ./scripts/config --file .config --disable RK_FLASH
-  ./scripts/config --file .config --disable RK_NAND
-  ./scripts/config --file .config --disable ROCKCHIP_SARADC
-  ./scripts/config --file .config --disable INPUT_SENSORS
-  ./scripts/config --file .config --disable MFD_DISPLAY_SERDES
-  ./scripts/config --file .config --disable SENSORS_INTEL_M10_BMC_HWMON
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_APOLLO
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_DECEXT
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_DECTLK
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_LTLK
-  ./scripts/config --file .config --disable SPEAKUP_SYNTH_SOFT
-  ./scripts/config --file .config --disable TOUCHSCREEN_GT9XX
-  ./scripts/config --file .config --disable TOUCHSCREEN_PARADE_I2C
-  ./scripts/config --file .config --disable TOUCHSCREEN_PARADE_LOADER
-  ./scripts/config --file .config --disable TOUCHSCREEN_PIXCIR
-  ./scripts/config --file .config --disable TOUCHSCREEN_RM_TS
-  ./scripts/config --file .config --disable TOUCHSCREEN_S6SY761
-  ./scripts/config --file .config --disable TOUCHSCREEN_SILEAD
-  ./scripts/config --file .config --disable TOUCHSCREEN_TSC2005
-  ./scripts/config --file .config --disable TOUCHSCREEN_TSC2007_IIO
-  ./scripts/config --file .config --disable TOUCHSCREEN_WACOM_W8001
-  ./scripts/config --file .config --disable USB_GL860
-  ./scripts/config --file .config --disable USB_GSPCA_JL2005BCD
-  ./scripts/config --file .config --disable USB_GSPCA_KINECT
-  ./scripts/config --file .config --disable USB_GSPCA_KONICA
-  ./scripts/config --file .config --disable USB_GSPCA_OV534
-  ./scripts/config --file .config --disable VIDEOBUF2_DMA_SG
-  ./scripts/config --file .config --disable VIDEO_AR2020
-  ./scripts/config --file .config --disable VIDEO_AW36518
-  ./scripts/config --file .config --disable VIDEO_CX88_ALSA
-  ./scripts/config --file .config --disable VIDEO_CX88_BLACKBIRD
-  ./scripts/config --file .config --disable VIDEO_GC05A2
-  ./scripts/config --file .config --disable VIDEO_GC08A3
-  ./scripts/config --file .config --disable VIDEO_MAX96712
-  ./scripts/config --file .config --disable VIDEO_MAX96714
-  ./scripts/config --file .config --disable VIDEO_MAX96722
-  ./scripts/config --file .config --disable VIDEO_MAX96756
-  ./scripts/config --file .config --disable VIDEO_MEDIATEK_MDP3
-  ./scripts/config --file .config --disable VIDEO_MIS2031
-  ./scripts/config --file .config --disable VIDEO_MIS4001
-  ./scripts/config --file .config --disable VIDEO_OG01A10
-  ./scripts/config --file .config --disable VIDEO_OG01A1B
-  ./scripts/config --file .config --disable VIDEO_OG02B10
-  ./scripts/config --file .config --disable VIDEO_OS02K10
-  ./scripts/config --file .config --disable VIDEO_OS04D10
-  ./scripts/config --file .config --disable VIDEO_QCOM_CAMSS
-  ./scripts/config --file .config --disable VIDEO_QCOM_VENUS
-  ./scripts/config --file .config --disable VIDEO_RK1608
-  ./scripts/config --file .config --disable VIDEO_ROCKCHIP_ISPP
-  ./scripts/config --file .config --disable VIDEO_ROCKCHIP_PREISP
-  ./scripts/config --file .config --disable VIDEO_SC1346
-  ./scripts/config --file .config --disable VIDEO_SC223A
-  ./scripts/config --file .config --disable VIDEO_SC2355
-  ./scripts/config --file .config --disable VIDEO_SC301IOT
-  ./scripts/config --file .config --disable VIDEO_SC3336
-  ./scripts/config --file .config --disable VIDEO_SC3336P
-  ./scripts/config --file .config --disable VIDEO_SC3338
-  ./scripts/config --file .config --disable VIDEO_SC430CS
-  ./scripts/config --file .config --disable VIDEO_SC4336
-  ./scripts/config --file .config --disable VIDEO_SC4336P
-  ./scripts/config --file .config --disable VIDEO_SC450AI
-  ./scripts/config --file .config --disable VIDEO_SC5336
-  ./scripts/config --file .config --disable VIDEO_SC830AI
-  ./scripts/config --file .config --disable VIDEO_SC831AI
-  ./scripts/config --file .config --disable VIDEO_SC850SL
-  ./scripts/config --file .config --disable VIDEO_SUN6I_MIPI_CSI2
-  ./scripts/config --file .config --disable ROCKCHIP_SARADC
-  ./scripts/config --file .config --disable INPUT_SENSORS
-  ./scripts/config --file .config --disable MFD_DISPLAY_SERDES
-  ./scripts/config --file .config --set-val IIO y
-
-  ./scripts/config --file .config --disable TOUCHSCREEN_CYPRESS_CYTTSP5
-  ./scripts/config --file .config --disable TOUCHSCREEN_FOCALTECH
-  ./scripts/config --file .config --disable TOUCHSCREEN_CYPRESS_CYTTSP5
-  ./scripts/config --file .config --disable TOUCHSCREEN_FOCALTECH
-  ./scripts/config --file .config --disable STMMAC_UIO
-  ./scripts/config --file .config --set-val RK_CMA_PROCFS y
-  ./scripts/config --file .config --set-val DMABUF_HEAPS_ROCKCHIP_CMA_HEAP y
-  ./scripts/config --file .config --set-val NETFILTER_XT_TARGET_SECMARK y
-  ./scripts/config --file .config --set-val DMABUF_HEAPS_SRAM y
-  ./scripts/config --file .config --set-val COMEDI_PCMAD y
-  ./scripts/config --file .config --set-val BCMA y
-  ./scripts/config --file .config --set-val TEST_MIN_HEAP y
-  ./scripts/config --file .config --set-val INPUT_CMA3000 y
-  ./scripts/config --file .config --set-val USB_HCD_BCMA y
-  ./scripts/config --file .config --set-val INPUT_CMA3000_I2C y
-  ./scripts/config --file .config --set-val NETFILTER_XT_TARGET_CONNSECMARK y
-  ./scripts/config --file .config --set-val DMABUF_HEAPS y
-  ./scripts/config --file .config --set-val RK_DMABUF_HEAPS y
-  ./scripts/config --file .config --set-val RK_DMABUF_HEAPS y_CMA_ENABLE_TRACE
-  ./scripts/config --file .config --disable ANDROID
-  ./scripts/config --file .config --disable COMPILE_TEST
-  ./scripts/config --file .config --disable DEBUG_INFO
-  ./scripts/config --file .config --disable DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT
-  ./scripts/config --file "${cfg}" --disable SYSTEM_TRUSTED_KEYS
-  ./scripts/config --file "${cfg}" --disable SYSTEM_REVOCATION_KEYS
-  ./scripts/config --file "${cfg}" --set-str SYSTEM_TRUSTED_KEYS ""
-  ./scripts/config --file "${cfg}" --set-str SYSTEM_REVOCATION_KEYS ""
-
-  make ARCH=arm64 ${CROSS_OPT} olddefconfig
-    sed -i "/sensors/d" drivers/input/Makefile 2>/dev/null || true
-  sed -i "/display-serdes/d" drivers/mfd/Makefile 2>/dev/null || true
-  make -k -j"$(nproc)" ARCH=arm64 ${CROSS_OPT} KCFLAGS="-Wno-error -Wno-incompatible-pointer-types -Wno-implicit-function-declaration" Image dtbs modules
-
-  local real_kver
-  real_kver="$(make -s ARCH=arm64 ${CROSS_OPT} kernelrelease)"
-  echo "${real_kver}" > "${STATE_DIR}/kernel_version.txt"
-  echo "[INFO] Compiled kernel version: ${real_kver}"
-}
-
-# ==============================================================================
-# Step 4: Build Kali ARM64 RootFS & Install Kernel Modules + Firmware
-# ==============================================================================
-step_rootfs() {
-  local kver
-  kver="$(cat "${STATE_DIR}/kernel_version.txt")"
-  cd "${KSRC_DIR}/linux-orangepi"
-
-  if [[ ! -x "${ROOTFS}/usr/bin/bash" ]]; then
-    while true; do
-      wait_for_net
-      echo "[DEBOOTSTRAP] Building Kali Linux ARM64 base system (stage 1)..."
-      if debootstrap --no-check-gpg --arch=arm64 --foreign --components=main,contrib,non-free,non-free-firmware \
-        "${KALI_SUITE}" "${ROOTFS}" "${KALI_MIRROR}"; then
-        break
-      fi
-      echo "[RETRY] Debootstrap stage 1 interrupted. Wiping partial rootfs and restarting..."
-      rm -rf "${ROOTFS:?}"/*
-      sleep 5
-    done
-
-    if [[ "${HOST_ARCH}" != "aarch64" ]]; then
-      cp -f /usr/bin/qemu-aarch64-static "${ROOTFS}/usr/bin/"
-    fi
-
-    while true; do
-      wait_for_net
-      echo "[DEBOOTSTRAP] Configuring Kali Linux ARM64 base system (stage 2)..."
-      if chroot "${ROOTFS}" /debootstrap/debootstrap --second-stage; then
-        break
-      fi
-      echo "[RETRY] Debootstrap stage 2 interrupted. Retrying in 5s..."
-      sleep 5
-    done
-  fi
-
-  rm -rf "${ROOTFS}/lib/modules/${kver}"
-  make ARCH=arm64 ${CROSS_OPT} INSTALL_MOD_PATH="${ROOTFS}" modules_install
-
-  mkdir -p "${ROOTFS}/lib/firmware"
-  cp -rf "${KSRC_DIR}/orangepi-firmware/"* "${ROOTFS}/lib/firmware/"
-
-  mkdir -p "${ROOTFS}/boot/dtbs/${kver}/rockchip/overlay"
-  cp -f arch/arm64/boot/Image "${ROOTFS}/boot/vmlinuz-${kver}"
-  cp -f arch/arm64/boot/dts/rockchip/rk3588-orangepi-5-plus.dtb "${ROOTFS}/boot/dtbs/${kver}/rockchip/"
-  cp -f arch/arm64/boot/dts/rockchip/overlay/*.dtbo "${ROOTFS}/boot/dtbs/${kver}/rockchip/overlay/" 2>/dev/null || true
-  cp -f .config "${ROOTFS}/boot/config-${kver}"
-  cp -f System.map "${ROOTFS}/boot/System.map-${kver}"
-
-  mkdir -p "${ROOTFS}/etc/modules-load.d"
-  cat <<'EOF' > "${ROOTFS}/etc/modules-load.d/rk3588-opi5plus.conf"
-rknpu
-bifrost_kbase
-rockchip_rga
-rk_hdmirx
-snd_soc_es8388
-snd_soc_hdmi_codec
-pcie_dw_rockchip
-r8169
-EOF
-
-  cat <<'EOF' > "${ROOTFS}/etc/fstab"
-LABEL=KALI_ROOT / ext4 defaults,noatime,errors=remount-ro 0 1
-LABEL=KALI_BOOT /boot ext4 defaults,noatime 0 2
-LABEL=KALI_EFI /boot/efi vfat umask=0077 0 2
-LABEL=KALI_SWAP none swap sw 0 0
-EOF
-
-  echo "${HOSTNAME_STR}" > "${ROOTFS}/etc/hostname"
-  cat <<EOF > "${ROOTFS}/etc/hosts"
-127.0.0.1 localhost
-127.0.1.1 ${HOSTNAME_STR}
-::1       localhost ip6-localhost ip6-loopback
-EOF
-
-  mkdir -p "${ROOTFS}/etc/apt"
-  cat <<EOF > "${ROOTFS}/etc/apt/sources.list"
-deb ${KALI_MIRROR} ${KALI_SUITE} main contrib non-free non-free-firmware
-EOF
-}
-
-# ==============================================================================
-# Step 5: Build 50GB 4-Partition GPT Image, GNOME Xorg + Synced VNC & GRUB
-# ==============================================================================
-step_image_and_grub() {
-  local kver
-  kver="$(cat "${STATE_DIR}/kernel_version.txt")"
-
-  rm -f "${OUT_IMG}"
-  truncate -s "${IMG_SIZE_GB}G" "${OUT_IMG}"
-
-  parted -s "${OUT_IMG}" mklabel gpt
-  parted -s "${OUT_IMG}" mkpart EFI fat32 1MiB 1025MiB
-  parted -s "${OUT_IMG}" set 1 esp on
-  parted -s "${OUT_IMG}" mkpart KALI_BOOT ext4 1025MiB 2049MiB
-  parted -s "${OUT_IMG}" mkpart KALI_SWAP linux-swap 2049MiB 18433MiB
-  parted -s "${OUT_IMG}" mkpart KALI_ROOT ext4 18433MiB 100%
-
-  LOOPDEV="$(losetup --find --show --partscan "${OUT_IMG}")"
-  partprobe "${LOOPDEV}" || true
-  sleep 2
-
-  mkfs.vfat -F 32 -n "KALI_EFI" "${LOOPDEV}p1"
-  mkfs.ext4 -F -L "KALI_BOOT" "${LOOPDEV}p2"
-  mkswap -L "KALI_SWAP" "${LOOPDEV}p3"
-  mkfs.ext4 -F -L "KALI_ROOT" "${LOOPDEV}p4"
-
-  mount "${LOOPDEV}p4" "${MNT}"
-  mkdir -p "${MNT}/boot"
-  mount "${LOOPDEV}p2" "${MNT}/boot"
-  mkdir -p "${MNT}/boot/efi"
-  mount "${LOOPDEV}p1" "${MNT}/boot/efi"
-
-  rsync -aHAX --numeric-ids "${ROOTFS}/" "${MNT}/"
-
-  mkdir -p "${MNT}/etc"
-  rm -f "${MNT}/etc/resolv.conf"
-  printf "nameserver 1.1.1.1
-nameserver 8.8.8.8
-" > "${MNT}/etc/resolv.conf"
-
-  mount --bind /dev "${MNT}/dev"
-  mount --bind /dev/pts "${MNT}/dev/pts"
-  mount -t proc proc "${MNT}/proc"
-  mount -t sysfs sys "${MNT}/sys"
-
-  cat <<EOF > "${MNT}/etc/build_env.sh"
-export TARGET_KVER="${kver}"
-export DEFAULT_USER="${DEFAULT_USER}"
-export DEFAULT_PASS="${DEFAULT_PASS}"
-export ROOT_PASS="${ROOT_PASS}"
-export VNC_PASS="${VNC_PASS}"
-EOF
-  chmod 600 "${MNT}/etc/build_env.sh"
-
-  chroot "${MNT}" /bin/bash -e <<'CHROOT_EOF'
-source /etc/build_env.sh
 export DEBIAN_FRONTEND=noninteractive
+WORK_DIR="/home/cloner/build_image_opi5plus"
+SRC_DIR="${WORK_DIR}/src"
+STATE_DIR="${WORK_DIR}/state"
+ROOTFS_DIR="${WORK_DIR}/rootfs_kali_uboot"
+MNT_DIR="${WORK_DIR}/mnt"
+OUT_DIR="/home/cloner"
+IMG_RAW="${WORK_DIR}/Kali-OrangePi5Plus-RK3588-1.0-KALI-FULL-HW-UBOOT.img"
+IMG_ZST="${OUT_DIR}/Kali-OrangePi5Plus-RK3588-1.0-KALI-FULL-HW-UBOOT.img.zst"
 
-while true; do
-  if apt-get update && apt-get -o Dpkg::Progress-Fancy="1" install -y -o Dpkg::Options::="--force-overwrite" --no-install-recommends \
-    systemd systemd-sysv udev dbus curl sudo locales initramfs-tools \
-    grub-efi-arm64 grub-common efibootmgr \
-    network-manager wireless-regdb iw rfkill bluetooth bluez \
-    wpasupplicant wireless-tools pciutils usbutils i2c-tools spi-tools can-utils \
-    openssh-server pulseaudio pavucontrol alsa-utils \
-    kali-desktop-gnome gdm3 \
-    xorg xserver-xorg-core xserver-xorg-video-fbdev xserver-xorg-video-dummy \
-    x11vnc net-tools iproute2 console-setup zstd gdisk cloud-guest-utils \
-    aircrack-ng macchanger jq git wget htop tmux nmap; then
-    break
-  fi
-  echo "[RETRY] Package installation inside chroot interrupted. Retrying in 5s..."
-  sleep 5
-done
+KALI_MIRROR="https://mirror.karneval.cz/pub/linux/kali"
+UBOOT_REPO="https://github.com/orangepi-xunlong/u-boot-orangepi.git"
+UBOOT_BRANCH="v2017.09-rk3588"
+RKBIN_REPO="https://github.com/orangepi-xunlong/rkbin.git"
+KERNEL_REPO="https://github.com/orangepi-xunlong/linux-orangepi.git"
+KERNEL_BRANCH="orange-pi-6.1-rk35xx"
+FIRMWARE_REPO="https://github.com/orangepi-xunlong/firmware.git"
 
-depmod -a "${TARGET_KVER}"
-update-initramfs -c -k "${TARGET_KVER}"
+mkdir -p "${WORK_DIR}" "${SRC_DIR}" "${STATE_DIR}" "${ROOTFS_DIR}" "${MNT_DIR}" "${OUT_DIR}"
+cd "${WORK_DIR}"
 
-sed -i 's/^# *en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen
-locale-gen
-echo "LANG=en_US.UTF-8" > /etc/locale.conf
+cleanup() {
+  umount -R -l "${MNT_DIR}" 2>/dev/null || true
+  losetup -D 2>/dev/null || true
+}
+trap cleanup EXIT
 
-echo "root:${ROOT_PASS}" | chpasswd
-if ! id -u "${DEFAULT_USER}" >/dev/null 2>&1; then
-  useradd -m -s /bin/bash -G sudo,netdev,bluetooth,video,audio,render,plugdev,dialout,i2c "${DEFAULT_USER}"
+echo "=================================================================="
+echo "[1/7] Installing Build Dependencies & Tools..."
+echo "=================================================================="
+if [[ ! -f "${STATE_DIR}/01_deps.done" ]]; then
+  apt-get update
+  apt-get install -y --no-install-recommends \
+    build-essential bc bison flex libssl-dev libncurses-dev libelf-dev \
+    dwarves cpio kmod git wget curl rsync parted gdisk dosfstools e2fsprogs \
+    debootstrap qemu-user-static binfmt-support arch-test u-boot-tools \
+    device-tree-compiler python3 python3-dev python3-setuptools python3-pyelftools \
+    swig zstd xz-utils coreutils util-linux ca-certificates gnupg
+  touch "${STATE_DIR}/01_deps.done"
+else
+  echo "[SKIP] Dependencies already installed."
 fi
-echo "${DEFAULT_USER}:${DEFAULT_PASS}" | chpasswd
-echo "${DEFAULT_USER} ALL=(ALL) NOPASSWD: ALL" > "/etc/sudoers.d/90-${DEFAULT_USER}"
-chmod 0440 "/etc/sudoers.d/90-${DEFAULT_USER}"
 
-mkdir -p /etc/gdm3
-cat <<EOF > /etc/gdm3/daemon.conf
-[daemon]
-WaylandEnable=false
-DefaultSession=gnome-xorg.desktop
-AutomaticLoginEnable=true
-AutomaticLogin=${DEFAULT_USER}
+echo "=================================================================="
+echo "[2/7] Fetching Kernel 6.1, U-Boot & Firmware Sources..."
+echo "=================================================================="
+if [[ ! -f "${STATE_DIR}/02_fetch.done" ]]; then
+  if [[ ! -d "${SRC_DIR}/linux-orangepi/.git" ]]; then
+    git clone --depth=1 -b "${KERNEL_BRANCH}" "${KERNEL_REPO}" "${SRC_DIR}/linux-orangepi"
+  fi
+  if [[ ! -d "${SRC_DIR}/orangepi-firmware/.git" ]]; then
+    git clone --depth=1 "${FIRMWARE_REPO}" "${SRC_DIR}/orangepi-firmware"
+  fi
+  touch "${STATE_DIR}/02_fetch.done"
+else
+  echo "[SKIP] Kernel & Firmware sources already fetched."
+fi
+
+if [[ ! -d "${SRC_DIR}/u-boot-orangepi/.git" ]]; then
+  git clone --depth=1 -b "${UBOOT_BRANCH}" "${UBOOT_REPO}" "${SRC_DIR}/u-boot-orangepi"
+fi
+if [[ ! -d "${SRC_DIR}/rkbin/.git" ]]; then
+  git clone --depth=1 "${RKBIN_REPO}" "${SRC_DIR}/rkbin"
+fi
+
+echo "=================================================================="
+echo "[3/7] Compiling Full-Hardware Kernel 6.1.99 + ALL Kernel Modules..."
+echo "=================================================================="
+cd "${SRC_DIR}/linux-orangepi"
+if [[ ! -f "${STATE_DIR}/03_compile.done" ]]; then
+  make ARCH=arm64 rockchip_linux_defconfig
+
+  # Enable 100% Hardware Features: NPU, VPU, GPU, HDMI-In/Out, USB3, WiFi Monitor/Injection, CAN, I2C, SPI, PWM, NVMe, ZRAM, Containers
+  ./scripts/config --enable CONFIG_LOCALVERSION_AUTO
+  ./scripts/config --set-str CONFIG_LOCALVERSION ""
+  ./scripts/config --enable CONFIG_ROCKCHIP_RKNPU
+  ./scripts/config --enable CONFIG_ROCKCHIP_RKNPU_DRM_GEM
+  ./scripts/config --enable CONFIG_DRM_ROCKCHIP
+  ./scripts/config --enable CONFIG_DRM_PANFROST
+  ./scripts/config --enable CONFIG_MALI_MIDGARD
+  ./scripts/config --enable CONFIG_MALI_CSF_SUPPORT
+  ./scripts/config --enable CONFIG_VIDEO_ROCKCHIP_RGA
+  ./scripts/config --enable CONFIG_VIDEO_ROCKCHIP_MPP
+  ./scripts/config --enable CONFIG_VIDEO_ROCKCHIP_HDMIRX
+  ./scripts/config --enable CONFIG_USB_XHCI_HCD
+  ./scripts/config --enable CONFIG_USB_DWC3
+  ./scripts/config --enable CONFIG_USB_DWC3_ROCKCHIP
+  ./scripts/config --enable CONFIG_TYPEC
+  ./scripts/config --enable CONFIG_TYPEC_TCPM
+  ./scripts/config --enable CONFIG_TYPEC_FUSB302
+  ./scripts/config --enable CONFIG_PCIE_ROCKCHIP_DW_HOST
+  ./scripts/config --enable CONFIG_BLK_DEV_NVME
+  ./scripts/config --enable CONFIG_R8169
+  ./scripts/config --enable CONFIG_CFG80211
+  ./scripts/config --enable CONFIG_CFG80211_WEXT
+  ./scripts/config --enable CONFIG_MAC80211
+  ./scripts/config --enable CONFIG_MAC80211_MESH
+  ./scripts/config --enable CONFIG_NL80211_TESTMODE
+  ./scripts/config --enable CONFIG_WIRELESS_EXT
+  ./scripts/config --enable CONFIG_RFKILL
+  ./scripts/config --enable CONFIG_BT
+  ./scripts/config --enable CONFIG_BT_RFCOMM
+  ./scripts/config --enable CONFIG_BT_BNEP
+  ./scripts/config --enable CONFIG_BT_HIDP
+  ./scripts/config --enable CONFIG_BT_HCIBTUSB
+  ./scripts/config --enable CONFIG_BT_HCIUART
+  ./scripts/config --enable CONFIG_CAN
+  ./scripts/config --enable CONFIG_CAN_RAW
+  ./scripts/config --enable CONFIG_CAN_BCM
+  ./scripts/config --enable CONFIG_CAN_DEV
+  ./scripts/config --enable CONFIG_I2C_CHARDEV
+  ./scripts/config --enable CONFIG_SPI_SPIDEV
+  ./scripts/config --enable CONFIG_GPIO_SYSFS
+  ./scripts/config --enable CONFIG_PWM_SYSFS
+  ./scripts/config --enable CONFIG_ZRAM
+  ./scripts/config --enable CONFIG_ZSMALLOC
+  ./scripts/config --enable CONFIG_CRYPTO_LZ4
+  ./scripts/config --enable CONFIG_CRYPTO_ZSTD
+  ./scripts/config --enable CONFIG_USB_SERIAL
+  ./scripts/config --enable CONFIG_USB_SERIAL_CH341
+  ./scripts/config --enable CONFIG_USB_SERIAL_CP210X
+  ./scripts/config --enable CONFIG_USB_SERIAL_FTDI_SIO
+  ./scripts/config --enable CONFIG_USB_NET_DRIVERS
+  ./scripts/config --enable CONFIG_USB_USBNET
+  ./scripts/config --enable CONFIG_USB_NET_RNDIS_HOST
+  ./scripts/config --enable CONFIG_USB_NET_CDCETHER
+  ./scripts/config --enable CONFIG_RTL8812AU
+  ./scripts/config --enable CONFIG_RTL8821CU
+  ./scripts/config --enable CONFIG_RTL88X2BU
+  ./scripts/config --enable CONFIG_MT7921E
+  ./scripts/config --enable CONFIG_MT7921U
+  ./scripts/config --enable CONFIG_IWLWIFI
+  ./scripts/config --enable CONFIG_IWLMVM
+  ./scripts/config --enable CONFIG_ATH9K_HTC
+  ./scripts/config --enable CONFIG_RT2800USB
+  ./scripts/config --enable CONFIG_CGROUPS
+  ./scripts/config --enable CONFIG_NAMESPACES
+  ./scripts/config --enable CONFIG_OVERLAY_FS
+  ./scripts/config --enable CONFIG_BRIDGE
+  ./scripts/config --enable CONFIG_VETH
+  ./scripts/config --enable CONFIG_NETFILTER_ADVANCED
+
+  # Enable ALL remaining unset hardware/driver options as loadable modules (=m)
+  make ARCH=arm64 olddefconfig
+  scripts/config --file .config -l | true
+  sed -i 's/^# \(CONFIG_[A-Z0-9_]*\) is not set$/\1=m/' .config
+  # Re-enforce critical built-in core options & disable incompatible debug/arch options
+  ./scripts/config --enable CONFIG_LOCALVERSION_AUTO
+  ./scripts/config --set-str CONFIG_LOCALVERSION ""
+  ./scripts/config --disable CONFIG_GCOV_KERNEL
+  ./scripts/config --disable CONFIG_KASAN
+  ./scripts/config --disable CONFIG_UBSAN
+  ./scripts/config --disable CONFIG_DEBUG_INFO
+  ./scripts/config --disable CONFIG_COMPILE_TEST
+  ./scripts/config --disable CONFIG_CPU_BIG_ENDIAN
+  ./scripts/config --disable CONFIG_STRICT_DEVMEM
+  ./scripts/config --disable CONFIG_IO_STRICT_DEVMEM
+  ./scripts/config --enable CONFIG_CRYPTO_LZ4
+  ./scripts/config --enable CONFIG_CRYPTO_ZSTD
+  ./scripts/config --enable CONFIG_EXT4_FS
+  ./scripts/config --enable CONFIG_VFAT_FS
+  ./scripts/config --enable CONFIG_NLS_CODEPAGE_437
+  ./scripts/config --enable CONFIG_NLS_ISO8859_1
+  ./scripts/config --enable CONFIG_BLK_DEV_NVME
+  ./scripts/config --enable CONFIG_MMC_DW
+  ./scripts/config --enable CONFIG_MMC_SDHCI
+  ./scripts/config --enable CONFIG_USB_XHCI_HCD
+  ./scripts/config --enable CONFIG_USB_DWC3
+  ./scripts/config --enable CONFIG_DRM_ROCKCHIP
+  make ARCH=arm64 olddefconfig
+
+  make -j"$(nproc)" ARCH=arm64 Image modules dtbs
+  KVER=$(make -s ARCH=arm64 kernelrelease)
+  echo "${KVER}" > "${STATE_DIR}/kernel_version.txt"
+  touch "${STATE_DIR}/03_compile.done"
+else
+  KVER=$(cat "${STATE_DIR}/kernel_version.txt")
+  echo "[SKIP] Kernel ${KVER} already compiled."
+fi
+
+echo "=================================================================="
+echo "[4/7] Compiling U-Boot Bootloader for Orange Pi 5 Plus (RK3588)..."
+echo "=================================================================="
+if [[ ! -f "${STATE_DIR}/04_uboot.done" ]]; then
+  cd "${SRC_DIR}/u-boot-orangepi"
+  BL31=$(find "${SRC_DIR}/rkbin" -name "rk3588_bl31_v*.elf" | sort -V | tail -n 1)
+  TPL=$(find "${SRC_DIR}/rkbin" -name "rk3588_ddr_lp4_2112MHz_lp5_2736MHz_v*.bin" | sort -V | tail -n 1)
+  if [[ -z "${BL31}" || -z "${TPL}" ]]; then
+    BL31=$(find "${SRC_DIR}/rkbin" -name "*rk3588*bl31*.elf" | head -n 1)
+    TPL=$(find "${SRC_DIR}/rkbin" -name "*rk3588*ddr*.bin" | head -n 1)
+  fi
+  echo "Using BL31: ${BL31}"
+  echo "Using DDR TPL: ${TPL}"
+  make distclean
+  make orangepi_5_plus_defconfig
+  make -j"$(nproc)" BL31="${BL31}" spl/u-boot-spl.bin u-boot.dtb u-boot.itb
+  ./tools/mkimage -n rk3588 -T rksd -d "${TPL}":spl/u-boot-spl.bin idbloader.img
+  cp -f idbloader.img "${WORK_DIR}/idbloader.img"
+  cp -f u-boot.itb "${WORK_DIR}/u-boot.itb"
+  touch "${STATE_DIR}/04_uboot.done"
+else
+  echo "[SKIP] U-Boot binaries (idbloader.img & u-boot.itb) already compiled."
+fi
+
+echo "=================================================================="
+echo "[5/7] Building Kali Linux ARM64 RootFS + Full Desktop & Tools..."
+echo "=================================================================="
+if [[ ! -f "${STATE_DIR}/05_rootfs.done" ]]; then
+  rm -rf "${ROOTFS_DIR}"
+  mkdir -p "${ROOTFS_DIR}"
+  stdbuf -oL -eL debootstrap --arch=arm64 --foreign kali-rolling "${ROOTFS_DIR}" "${KALI_MIRROR}"
+
+  mkdir -p "${ROOTFS_DIR}/usr/bin"
+  cp -f /usr/bin/qemu-aarch64-static "${ROOTFS_DIR}/usr/bin/" 2>/dev/null || true
+
+  mount -t proc /proc "${ROOTFS_DIR}/proc"
+  mount --rbind /sys "${ROOTFS_DIR}/sys"
+  mount --rbind /dev "${ROOTFS_DIR}/dev"
+
+  stdbuf -oL -eL chroot "${ROOTFS_DIR}" /debootstrap/debootstrap --second-stage
+
+  cat > "${ROOTFS_DIR}/etc/apt/sources.list" <<EOF
+deb ${KALI_MIRROR} kali-rolling main contrib non-free non-free-firmware
 EOF
 
-mkdir -p /etc/dconf/db/local.d
-cat <<'EOF' > /etc/dconf/db/local.d/00-no-blank
-[org/gnome/desktop/session]
-idle-delay=uint32 0
-
-[org/gnome/desktop/screensaver]
-lock-enabled=false
-idle-activation-enabled=false
+  echo "kali-opi5plus" > "${ROOTFS_DIR}/etc/hostname"
+  cat > "${ROOTFS_DIR}/etc/hosts" <<EOF
+127.0.0.1   localhost
+127.0.1.1   kali-opi5plus
+::1         localhost ip6-localhost ip6-loopback
 EOF
-dconf update || true
 
-mkdir -p /etc/X11/xorg.conf.d
-cat <<'EOF' > /etc/X11/xorg.conf.d/10-rockchip-fbdev.conf
+  stdbuf -oL -eL chroot "${ROOTFS_DIR}" /bin/bash -c "
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y --no-install-recommends \
+      kali-linux-core kali-desktop-xfce xorg xserver-xorg-video-fbdev \
+      dbus-x11 network-manager openssh-server sudo curl wget git vim nano \
+      htop net-tools wireless-tools iw wpasupplicant rfkill bluetooth bluez \
+      usbutils pciutils parted cloud-guest-utils gdisk zram-tools \
+      tigervnc-standalone-server tigervnc-common firmware-linux-free \
+      aircrack-ng nmap tcpdump wireshark-common macchanger reaver bully \
+      pixiewps hcxdumptool hcxtools kismet can-utils i2c-tools spi-tools \
+      python3 python3-pip
+    apt-get clean
+    rm -rf /var/lib/apt/lists/*
+  "
+
+  # Install Kernel Modules & Firmware into RootFS
+  cd "${SRC_DIR}/linux-orangepi"
+  make ARCH=arm64 INSTALL_MOD_PATH="${ROOTFS_DIR}" modules_install
+  mkdir -p "${ROOTFS_DIR}/lib/firmware"
+  cp -rf "${SRC_DIR}/orangepi-firmware/"* "${ROOTFS_DIR}/lib/firmware/" 2>/dev/null || true
+
+  # Configure Xorg fbdev + VNC + Users + Auto-Resize Helper
+  mkdir -p "${ROOTFS_DIR}/etc/X11/xorg.conf.d"
+  cat > "${ROOTFS_DIR}/etc/X11/xorg.conf.d/20-fbdev.conf" <<EOF
 Section "Device"
-    Identifier  "Rockchip Video Device"
+    Identifier  "Rockchip FBDEV"
     Driver      "fbdev"
     Option      "fbdev" "/dev/fb0"
 EndSection
 EOF
 
-mkdir -p /etc/x11vnc
-x11vnc -storepasswd "${VNC_PASS}" /etc/x11vnc/vncpwd
-chmod 600 /etc/x11vnc/vncpwd
+  chroot "${ROOTFS_DIR}" /bin/bash -c "
+    id -u cloner >/dev/null 2>&1 || useradd -m -G sudo,video,audio,render,input,netdev,plugdev,dialout -s /bin/bash cloner
+    echo 'root:farzad' | chpasswd
+    echo 'cloner:farzad' | chpasswd
+    echo 'cloner ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/cloner
+    chmod 0440 /etc/sudoers.d/cloner
+    mkdir -p /home/cloner/.vnc
+    echo 'farzad' | vncpasswd -f > /home/cloner/.vnc/passwd
+    chmod 600 /home/cloner/.vnc/passwd
+    chown -R cloner:cloner /home/cloner/.vnc
+    systemctl enable NetworkManager ssh lightdm bluetooth 2>/dev/null || true
+  "
 
-cat <<'EOF' > /etc/systemd/system/x11vnc.service
-[Unit]
-Description=x11vnc Remote Desktop Synced with Primary Display (:0)
-After=display-manager.service network-online.target
-Wants=network-online.target
+  umount -R -l "${ROOTFS_DIR}/proc" "${ROOTFS_DIR}/sys" "${ROOTFS_DIR}/dev" 2>/dev/null || true
+  touch "${STATE_DIR}/05_rootfs.done"
+else
+  echo "[SKIP] Kali RootFS already built."
+fi
 
-[Service]
-Type=simple
-ExecStartPre=/bin/sleep 5
-ExecStart=/usr/bin/x11vnc -display :0 -auth guess -forever -loop -noxdamage -repeat -rfbauth /etc/x11vnc/vncpwd -rfbport 5900 -shared
-Restart=always
-RestartSec=3
+echo "=================================================================="
+echo "[6/7] Creating 7GB Image (p1=EFI, p2=Boot, p3=Root 4.5G, p4=Swap 1G) + U-Boot..."
+echo "=================================================================="
+KVER=$(cat "${STATE_DIR}/kernel_version.txt")
+rm -f "${IMG_RAW}" "${IMG_ZST}"
+truncate -s 7G "${IMG_RAW}"
 
-[Install]
-WantedBy=multi-user.target
+# Partition Layout:
+# Reserve sectors 34..32767 (16MB) for U-Boot idbloader.img & u-boot.itb
+# p1: 512M EFI (FAT32)
+# p2: 1G Boot (EXT4)
+# p3: 4.5G Root (EXT4)
+# p4: Remaining (~1G) Swap
+sgdisk --zap-all "${IMG_RAW}"
+sgdisk -n 1:32768:+512M -t 1:EF00 -c 1:"EFI" "${IMG_RAW}"
+sgdisk -n 2:0:+1024M   -t 2:8300 -c 2:"BOOT" "${IMG_RAW}"
+sgdisk -n 3:0:+4608M   -t 3:8300 -c 3:"KALI_ROOT" "${IMG_RAW}"
+sgdisk -n 4:0:0        -t 4:8200 -c 4:"KALI_SWAP" "${IMG_RAW}"
+
+# Write U-Boot Bootloader to reserved sectors before p1
+dd if="${WORK_DIR}/idbloader.img" of="${IMG_RAW}" seek=64 conv=notrunc,fsync status=none
+dd if="${WORK_DIR}/u-boot.itb" of="${IMG_RAW}" seek=16384 conv=notrunc,fsync status=none
+
+LOOP=$(losetup -fP --show "${IMG_RAW}")
+mkfs.vfat -F 32 -n "EFI" "${LOOP}p1"
+mkfs.ext4 -F -L "BOOT" "${LOOP}p2"
+mkfs.ext4 -F -L "KALI_ROOT" "${LOOP}p3"
+mkswap -L "KALI_SWAP" "${LOOP}p4"
+
+UUID_EFI=$(blkid -s UUID -o value "${LOOP}p1")
+UUID_BOOT=$(blkid -s UUID -o value "${LOOP}p2")
+UUID_ROOT=$(blkid -s UUID -o value "${LOOP}p3")
+UUID_SWAP=$(blkid -s UUID -o value "${LOOP}p4")
+
+mkdir -p "${MNT_DIR}"
+mount "${LOOP}p3" "${MNT_DIR}"
+mkdir -p "${MNT_DIR}/boot"
+mount "${LOOP}p2" "${MNT_DIR}/boot"
+mkdir -p "${MNT_DIR}/boot/efi"
+mount "${LOOP}p1" "${MNT_DIR}/boot/efi"
+
+echo "Syncing RootFS into p3 (KALI_ROOT)..."
+rsync -aHAX --info=progress2 "${ROOTFS_DIR}/" "${MNT_DIR}/"
+
+# Install Kernel Image, System.map, Config, DTBs & extlinux.conf into p2 (/boot)
+cd "${SRC_DIR}/linux-orangepi"
+cp -f "arch/arm64/boot/Image" "${MNT_DIR}/boot/vmlinuz-${KVER}"
+cp -f ".config" "${MNT_DIR}/boot/config-${KVER}"
+cp -f "System.map" "${MNT_DIR}/boot/System.map-${KVER}"
+mkdir -p "${MNT_DIR}/boot/dtbs/${KVER}/rockchip" "${MNT_DIR}/boot/dtb/rockchip"
+cp -f arch/arm64/boot/dts/rockchip/*.dtb "${MNT_DIR}/boot/dtbs/${KVER}/rockchip/"
+cp -f arch/arm64/boot/dts/rockchip/rk3588-orangepi-5-plus.dtb "${MNT_DIR}/boot/dtb/rockchip/"
+
+# Generate initramfs inside chroot
+mount -t proc /proc "${MNT_DIR}/proc"
+mount --rbind /sys "${MNT_DIR}/sys"
+mount --rbind /dev "${MNT_DIR}/dev"
+chroot "${MNT_DIR}" update-initramfs -c -k "${KVER}"
+umount -R -l "${MNT_DIR}/proc" "${MNT_DIR}/sys" "${MNT_DIR}/dev" 2>/dev/null || true
+
+# Configure U-Boot extlinux.conf
+mkdir -p "${MNT_DIR}/boot/extlinux"
+cat > "${MNT_DIR}/boot/extlinux/extlinux.conf" <<EOF
+timeout 30
+default Kali-OPI5Plus-6.1
+
+label Kali-OPI5Plus-6.1
+    kernel /vmlinuz-${KVER}
+    initrd /initrd.img-${KVER}
+    fdt /dtbs/${KVER}/rockchip/rk3588-orangepi-5-plus.dtb
+    append root=UUID=${UUID_ROOT} rw rootwait console=ttyS2,1500000 console=tty1 video=HDMI-A-1:1920x1080@60 cgroup_enable=cpuset cgroup_memory=1 cgroup_enable=memory swapaccount=1
 EOF
 
-systemctl enable NetworkManager
-systemctl enable bluetooth
-systemctl enable ssh
-systemctl enable gdm3
-systemctl enable x11vnc.service
-
-grub-install --target=arm64-efi --efi-directory=/boot/efi --bootloader-id=kali --removable --no-nvram
-grub-install --target=arm64-efi --efi-directory=/boot/efi --bootloader-id=kali --no-nvram || true
-
-mkdir -p /boot/grub
-cat <<EOF > /boot/grub/grub.cfg
-set default=0
-set timeout=3
-
-menuentry "Kali Linux (${TARGET_KVER}) - Orange Pi 5 Plus (RK3588 Full HW)" {
-    insmod gzio
-    insmod part_gpt
-    insmod ext2
-    search --no-floppy --label --set=root KALI_BOOT
-    linux /vmlinuz-${TARGET_KVER} root=LABEL=KALI_ROOT rw rootwait console=tty0 console=ttyS2,1500000 clk_ignore_unused
-    initrd /initrd.img-${TARGET_KVER}
-    devicetree /dtbs/${TARGET_KVER}/rockchip/rk3588-orangepi-5-plus.dtb
-}
+# Configure /etc/fstab with p1=EFI, p2=Boot, p3=Root, p4=Swap
+cat > "${MNT_DIR}/etc/fstab" <<EOF
+UUID=${UUID_ROOT}  /          ext4  defaults,noatime,errors=remount-ro  0  1
+UUID=${UUID_BOOT}  /boot      ext4  defaults,noatime                    0  2
+UUID=${UUID_EFI}   /boot/efi  vfat  umask=0077                          0  1
+UUID=${UUID_SWAP}  none       swap  sw                                  0  0
 EOF
 
-rm -f /etc/build_env.sh
-apt-get clean
-rm -rf /var/lib/apt/lists/*
-CHROOT_EOF
+sync
+umount -R -l "${MNT_DIR}"
+losetup -d "${LOOP}"
 
-  rm -f "${MNT}/usr/bin/qemu-aarch64-static"
+echo "=================================================================="
+echo "[7/7] Compressing Final Image with ZSTD & Cleaning Raw Image..."
+echo "=================================================================="
+zstd -T0 -6 --sparse "${IMG_RAW}" -o "${IMG_ZST}"
+rm -f "${IMG_RAW}"
 
-  sync
-  cleanup
-  trap - EXIT
-}
-
-# ==============================================================================
-# Execute All Steps Sequentially with Crash/Network Recovery
-# ==============================================================================
-run_step "01_deps" "Install host dependencies" step_deps
-run_step "02_fetch" "Fetch Orange Pi 6.1 RK3588 kernel & firmware" step_fetch_sources
-run_step "03_compile" "Compile full-module kernel & drivers" step_compile_kernel
-run_step "04_rootfs" "Build Kali arm64 rootfs & install modules" step_rootfs
-run_step "05_image" "Build 4-partition UEFI GRUB image + GNOME + VNC" step_image_and_grub
-
-echo "============================================================"
-echo "SUCCESS: ${OUT_IMG}"
-echo "User/Pass: ${DEFAULT_USER} / ${DEFAULT_PASS} | Root Pass: ${ROOT_PASS}"
-echo "VNC Port: 5900 (Password: ${VNC_PASS}) - Synced with Display :0"
-echo "============================================================"
+echo "=================================================================="
+echo "SUCCESS! Full-Hardware Kali U-Boot Image Ready:"
+ls -lh "${IMG_ZST}"
+echo "Users: root / cloner | Password: farzad | VNC Password: farzad"
+echo "=================================================================="
