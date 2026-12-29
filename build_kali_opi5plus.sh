@@ -13,14 +13,14 @@ if [[ $EUID -ne 0 ]]; then
 fi
 
 export DEBIAN_FRONTEND=noninteractive
-WORK_DIR="/home/cloner/build_image_opi5plus"
+WORK_DIR="/build_image_opi5plus"
 SRC_DIR="${WORK_DIR}/src"
 STATE_DIR="${WORK_DIR}/state"
-ROOTFS_DIR="${WORK_DIR}/rootfs_kali_uboot"
+ROOTFS_DIR="${WOroot/RK_DIR}/rootfs_kali_uboot"
 MNT_DIR="${WORK_DIR}/mnt"
-OUT_DIR="/home/cloner"
+OUT_DIR="/root/"
 IMG_RAW="${WORK_DIR}/Kali-OrangePi5Plus-RK3588-1.0-KALI-FULL-HW-UBOOT.img"
-IMG_ZST="${OUT_DIR}/Kali-OrangePi5Plus-RK3588-1.0-KALI-FULL-HW-UBOOT.img.zst"
+IMG_ZST="${OUTroot/_DIR}/Kali-OrangePi5Plus-RK3588-1.0-KALI-FULL-HW-UBOOT.img.zst"
 
 KALI_MIRROR="https://mirror.karneval.cz/pub/linux/kali"
 UBOOT_REPO="https://github.com/orangepi-xunlong/u-boot-orangepi.git"
