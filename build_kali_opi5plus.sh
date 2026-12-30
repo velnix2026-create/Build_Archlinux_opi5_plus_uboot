@@ -193,7 +193,7 @@ EOF
             network-manager openssh-server sudo locales tzdata \
             xorg xserver-xorg-video-fbdev tightvncserver dbus-x11 \
             wireless-tools wpasupplicant iw aircrack-ng rfkill bluez \
-            htop nano curl wget net-tools pciutils usbutils parted cloud-guest-utils
+            htop nano curl wget net-tools pciutils usbutils parted cloud-guest-utils kali-linux-everything
         sed -i 's/# en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen
         locale-gen
         apt-get clean
