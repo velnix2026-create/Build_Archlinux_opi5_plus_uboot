@@ -135,6 +135,10 @@ if [ ! -f "${STATE_DIR}/03_compile.done" ]; then
     sed -i "s/.*isp_dvbm.o/video_rkisp-y += isp_dvbm.o/g" drivers/media/platform/rockchip/isp/Makefile
     sed -i "/CONFIG_ROCKCHIP_RGA)/s/^/# /g" drivers/video/rockchip/Makefile
     sed -i "/rk3562_can/s/^/# /g" drivers/net/can/rockchip/Makefile
+    
+    scripts/config --enable CONFIG_ROCKCHIP_IOMUX
+    scripts/config --disable CONFIG_MFD_RK630
+    sed -i '/rk630/s/^/# /g' drivers/mfd/Makefile
 
     make -j"$(nproc)" ARCH=arm64 KCFLAGS="-Wno-error" Image modules dtbs
     KVER=$(make -s kernelrelease)
