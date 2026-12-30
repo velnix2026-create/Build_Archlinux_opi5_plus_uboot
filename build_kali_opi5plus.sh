@@ -1,5 +1,5 @@
 ================================================================================
- BASH BUILD SCRIPT: kali_opi5_plus_full_uboot_v3.sh
+ ####BASH BUILD SCRIPT: kali_opi5_plus_full_uboot_v3.sh
 ================================================================================
 #!/usr/bin/env bash
 set -Eeuo pipefail
