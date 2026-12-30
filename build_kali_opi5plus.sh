@@ -1,274 +1,214 @@
+================================================================================
+ BASH BUILD SCRIPT: kali_opi5_plus_full_uboot_v3.sh
+================================================================================
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# ==============================================================================
-# Kali Linux Full Hardware + Full Kernel Modules (6.1.99) + U-Boot + extlinux
-# Target: Orange Pi 5 Plus (RK3588) | Partition Layout: p1=EFI, p2=Boot, p3=Root(4.5G), p4=Swap(1G)
-# Output: Auto-compressed .img.zst (~1.3 GB)
-# ==============================================================================
-
-if [[ $EUID -ne 0 ]]; then
-  echo "ERROR: Please run as root (sudo bash $0)"
-  exit 1
-fi
-
-export DEBIAN_FRONTEND=noninteractive
-WORK_DIR="/build_image_opi5plus"
+WORK_DIR="/opt/build_image_opi5plus"
 SRC_DIR="${WORK_DIR}/src"
-STATE_DIR="${WORK_DIR}/state"
-ROOTFS_DIR="${WOroot/RK_DIR}/rootfs_kali_uboot"
+ROOTFS_DIR="${WORK_DIR}/rootfs"
 MNT_DIR="${WORK_DIR}/mnt"
-OUT_DIR="/root/"
-IMG_RAW="${WORK_DIR}/Kali-OrangePi5Plus-RK3588-1.0-KALI-FULL-HW-UBOOT.img"
-IMG_ZST="${OUTroot/_DIR}/Kali-OrangePi5Plus-RK3588-1.0-KALI-FULL-HW-UBOOT.img.zst"
+STATE_DIR="${WORK_DIR}/state"
+LOG_FILE="${WORK_DIR}/build_uboot.log"
+ERR_FILE="${WORK_DIR}/LAST_ERROR.txt"
+IMG_NAME="Kali-OrangePi5Plus-RK3588-1.0-KALI-FULL-HW-UBOOT.img"
+IMG_RAW="${WORK_DIR}/${IMG_NAME}"
+IMG_ZST="${WORK_DIR}/${IMG_NAME}.zst"
+KALI_MIRROR="http://mirrors.ocf.berkeley.edu/kali"
 
-KALI_MIRROR="https://mirror.karneval.cz/pub/linux/kali"
-UBOOT_REPO="https://github.com/orangepi-xunlong/u-boot-orangepi.git"
-UBOOT_BRANCH="v2017.09-rk3588"
-RKBIN_REPO="https://github.com/orangepi-xunlong/rkbin.git"
-KERNEL_REPO="https://github.com/orangepi-xunlong/linux-orangepi.git"
-KERNEL_BRANCH="orange-pi-6.1-rk35xx"
-FIRMWARE_REPO="https://github.com/orangepi-xunlong/firmware.git"
-
-mkdir -p "${WORK_DIR}" "${SRC_DIR}" "${STATE_DIR}" "${ROOTFS_DIR}" "${MNT_DIR}" "${OUT_DIR}"
+mkdir -p "${WORK_DIR}" "${SRC_DIR}" "${ROOTFS_DIR}" "${MNT_DIR}" "${STATE_DIR}"
 cd "${WORK_DIR}"
 
-cleanup() {
-  umount -R -l "${MNT_DIR}" 2>/dev/null || true
-  losetup -D 2>/dev/null || true
+exec > >(stdbuf -oL -eL tee -a "${LOG_FILE}") 2>&1
+
+on_error() {
+    local exit_code=$?
+    local line_no=$1
+    local cmd="$2"
+    {
+        echo "=================================================="
+        echo "BUILD FAILED AT LINE: ${line_no}"
+        echo "EXIT CODE: ${exit_code}"
+        echo "FAILED COMMAND: ${cmd}"
+        echo "=================================================="
+    } | tee "${ERR_FILE}" >&2
+    umount -R -l "${MNT_DIR}" 2>/dev/null || true
+    umount -R -l "${ROOTFS_DIR}/proc" "${ROOTFS_DIR}/sys" "${ROOTFS_DIR}/dev" 2>/dev/null || true
+    losetup -D 2>/dev/null || true
+    exit "${exit_code}"
 }
-trap cleanup EXIT
+trap 'on_error ${LINENO} "${BASH_COMMAND}"' ERR
 
-echo "=================================================================="
-echo "[1/7] Installing Build Dependencies & Tools..."
-echo "=================================================================="
-if [[ ! -f "${STATE_DIR}/01_deps.done" ]]; then
-  apt-get update
-  apt-get install -y --no-install-recommends \
-    build-essential bc bison flex libssl-dev libncurses-dev libelf-dev \
-    dwarves cpio kmod git wget curl rsync parted gdisk dosfstools e2fsprogs \
-    debootstrap qemu-user-static binfmt-support arch-test u-boot-tools \
-    device-tree-compiler python3 python3-dev python3-setuptools python3-pyelftools \
-    swig zstd xz-utils coreutils util-linux ca-certificates gnupg
-  touch "${STATE_DIR}/01_deps.done"
+echo "[1/7] Installing Host Dependencies..."
+if [ ! -f "${STATE_DIR}/01_deps.done" ]; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -y
+    apt-get install -y --no-install-recommends         git build-essential gcc-aarch64-linux-gnu g++-aarch64-linux-gnu         bison flex libssl-dev libncurses-dev bc device-tree-compiler u-boot-tools         debootstrap qemu-user-static binfmt-support gdisk parted dosfstools e2fsprogs         rsync wget curl ca-certificates cpio kmod zstd python3 python3-pyelftools swig libpython3-dev
+    update-binfmts --enable qemu-aarch64 2>/dev/null || true
+    touch "${STATE_DIR}/01_deps.done"
 else
-  echo "[SKIP] Dependencies already installed."
+    echo "[SKIP] Host dependencies already installed."
 fi
 
-echo "=================================================================="
-echo "[2/7] Fetching Kernel 6.1, U-Boot & Firmware Sources..."
-echo "=================================================================="
-if [[ ! -f "${STATE_DIR}/02_fetch.done" ]]; then
-  if [[ ! -d "${SRC_DIR}/linux-orangepi/.git" ]]; then
-    git clone --depth=1 -b "${KERNEL_BRANCH}" "${KERNEL_REPO}" "${SRC_DIR}/linux-orangepi"
-  fi
-  if [[ ! -d "${SRC_DIR}/orangepi-firmware/.git" ]]; then
-    git clone --depth=1 "${FIRMWARE_REPO}" "${SRC_DIR}/orangepi-firmware"
-  fi
-  touch "${STATE_DIR}/02_fetch.done"
+echo "[2/7] Cloning Kernel, Firmware, U-Boot & RKBIN Sources..."
+if [ ! -f "${STATE_DIR}/02_clone.done" ]; then
+    cd "${SRC_DIR}"
+    [ -d "linux-orangepi" ] || git clone --depth=1 -b orange-pi-6.1-rk35xx https://github.com/orangepi-xunlong/linux-orangepi.git
+    [ -d "orangepi-firmware" ] || git clone --depth=1 https://github.com/orangepi-xunlong/orangepi-firmware.git
+    [ -d "u-boot-orangepi" ] || git clone --depth=1 -b v2017.09-rk3588 https://github.com/orangepi-xunlong/u-boot-orangepi.git
+    [ -d "rkbin" ] || git clone --depth=1 https://github.com/rockchip-linux/rkbin.git
+    touch "${STATE_DIR}/02_clone.done"
 else
-  echo "[SKIP] Kernel & Firmware sources already fetched."
+    echo "[SKIP] Sources already cloned."
 fi
 
-if [[ ! -d "${SRC_DIR}/u-boot-orangepi/.git" ]]; then
-  git clone --depth=1 -b "${UBOOT_BRANCH}" "${UBOOT_REPO}" "${SRC_DIR}/u-boot-orangepi"
-fi
-if [[ ! -d "${SRC_DIR}/rkbin/.git" ]]; then
-  git clone --depth=1 "${RKBIN_REPO}" "${SRC_DIR}/rkbin"
-fi
+echo "[3/7] Configuring & Compiling Full-Hardware Kernel 6.1.99..."
+if [ ! -f "${STATE_DIR}/03_compile.done" ]; then
+    cd "${SRC_DIR}/linux-orangepi"
+    export ARCH=arm64
+    export CROSS_COMPILE=aarch64-linux-gnu-
 
-echo "=================================================================="
-echo "[3/7] Compiling Full-Hardware Kernel 6.1.99 + ALL Kernel Modules..."
-echo "=================================================================="
-cd "${SRC_DIR}/linux-orangepi"
-if [[ ! -f "${STATE_DIR}/03_compile.done" ]]; then
-  make ARCH=arm64 rockchip_linux_defconfig
+    if [ ! -f ".config" ]; then
+        make rockchip_linux_defconfig
+    fi
 
-  # Enable 100% Hardware Features: NPU, VPU, GPU, HDMI-In/Out, USB3, WiFi Monitor/Injection, CAN, I2C, SPI, PWM, NVMe, ZRAM, Containers
-  ./scripts/config --enable CONFIG_LOCALVERSION_AUTO
-  ./scripts/config --set-str CONFIG_LOCALVERSION ""
-  ./scripts/config --enable CONFIG_ROCKCHIP_RKNPU
-  ./scripts/config --enable CONFIG_ROCKCHIP_RKNPU_DRM_GEM
-  ./scripts/config --enable CONFIG_DRM_ROCKCHIP
-  ./scripts/config --enable CONFIG_DRM_PANFROST
-  ./scripts/config --enable CONFIG_MALI_MIDGARD
-  ./scripts/config --enable CONFIG_MALI_CSF_SUPPORT
-  ./scripts/config --enable CONFIG_VIDEO_ROCKCHIP_RGA
-  ./scripts/config --enable CONFIG_VIDEO_ROCKCHIP_MPP
-  ./scripts/config --enable CONFIG_VIDEO_ROCKCHIP_HDMIRX
-  ./scripts/config --enable CONFIG_USB_XHCI_HCD
-  ./scripts/config --enable CONFIG_USB_DWC3
-  ./scripts/config --enable CONFIG_USB_DWC3_ROCKCHIP
-  ./scripts/config --enable CONFIG_TYPEC
-  ./scripts/config --enable CONFIG_TYPEC_TCPM
-  ./scripts/config --enable CONFIG_TYPEC_FUSB302
-  ./scripts/config --enable CONFIG_PCIE_ROCKCHIP_DW_HOST
-  ./scripts/config --enable CONFIG_BLK_DEV_NVME
-  ./scripts/config --enable CONFIG_R8169
-  ./scripts/config --enable CONFIG_CFG80211
-  ./scripts/config --enable CONFIG_CFG80211_WEXT
-  ./scripts/config --enable CONFIG_MAC80211
-  ./scripts/config --enable CONFIG_MAC80211_MESH
-  ./scripts/config --enable CONFIG_NL80211_TESTMODE
-  ./scripts/config --enable CONFIG_WIRELESS_EXT
-  ./scripts/config --enable CONFIG_RFKILL
-  ./scripts/config --enable CONFIG_BT
-  ./scripts/config --enable CONFIG_BT_RFCOMM
-  ./scripts/config --enable CONFIG_BT_BNEP
-  ./scripts/config --enable CONFIG_BT_HIDP
-  ./scripts/config --enable CONFIG_BT_HCIBTUSB
-  ./scripts/config --enable CONFIG_BT_HCIUART
-  ./scripts/config --enable CONFIG_CAN
-  ./scripts/config --enable CONFIG_CAN_RAW
-  ./scripts/config --enable CONFIG_CAN_BCM
-  ./scripts/config --enable CONFIG_CAN_DEV
-  ./scripts/config --enable CONFIG_I2C_CHARDEV
-  ./scripts/config --enable CONFIG_SPI_SPIDEV
-  ./scripts/config --enable CONFIG_GPIO_SYSFS
-  ./scripts/config --enable CONFIG_PWM_SYSFS
-  ./scripts/config --enable CONFIG_ZRAM
-  ./scripts/config --enable CONFIG_ZSMALLOC
-  ./scripts/config --enable CONFIG_CRYPTO_LZ4
-  ./scripts/config --enable CONFIG_CRYPTO_ZSTD
-  ./scripts/config --enable CONFIG_USB_SERIAL
-  ./scripts/config --enable CONFIG_USB_SERIAL_CH341
-  ./scripts/config --enable CONFIG_USB_SERIAL_CP210X
-  ./scripts/config --enable CONFIG_USB_SERIAL_FTDI_SIO
-  ./scripts/config --enable CONFIG_USB_NET_DRIVERS
-  ./scripts/config --enable CONFIG_USB_USBNET
-  ./scripts/config --enable CONFIG_USB_NET_RNDIS_HOST
-  ./scripts/config --enable CONFIG_USB_NET_CDCETHER
-  ./scripts/config --enable CONFIG_RTL8812AU
-  ./scripts/config --enable CONFIG_RTL8821CU
-  ./scripts/config --enable CONFIG_RTL88X2BU
-  ./scripts/config --enable CONFIG_MT7921E
-  ./scripts/config --enable CONFIG_MT7921U
-  ./scripts/config --enable CONFIG_IWLWIFI
-  ./scripts/config --enable CONFIG_IWLMVM
-  ./scripts/config --enable CONFIG_ATH9K_HTC
-  ./scripts/config --enable CONFIG_RT2800USB
-  ./scripts/config --enable CONFIG_CGROUPS
-  ./scripts/config --enable CONFIG_NAMESPACES
-  ./scripts/config --enable CONFIG_OVERLAY_FS
-  ./scripts/config --enable CONFIG_BRIDGE
-  ./scripts/config --enable CONFIG_VETH
-  ./scripts/config --enable CONFIG_NETFILTER_ADVANCED
+    ./scripts/config --disable CONFIG_LOCALVERSION_AUTO || true
+    ./scripts/config --set-str CONFIG_LOCALVERSION "" || true
 
-  # Enable ALL remaining unset hardware/driver options as loadable modules (=m)
-  make ARCH=arm64 olddefconfig
-  scripts/config --file .config -l | true
-  sed -i 's/^# \(CONFIG_[A-Z0-9_]*\) is not set$/\1=m/' .config
-  # Re-enforce critical built-in core options & disable incompatible debug/arch options
-  ./scripts/config --enable CONFIG_LOCALVERSION_AUTO
-  ./scripts/config --set-str CONFIG_LOCALVERSION ""
-  ./scripts/config --disable CONFIG_GCOV_KERNEL
-  ./scripts/config --disable CONFIG_KASAN
-  ./scripts/config --disable CONFIG_UBSAN
-  ./scripts/config --disable CONFIG_DEBUG_INFO
-  ./scripts/config --disable CONFIG_COMPILE_TEST
-  ./scripts/config --disable CONFIG_CPU_BIG_ENDIAN
-  ./scripts/config --disable CONFIG_STRICT_DEVMEM
-  ./scripts/config --disable CONFIG_IO_STRICT_DEVMEM
-  ./scripts/config --enable CONFIG_CRYPTO_LZ4
-  ./scripts/config --enable CONFIG_CRYPTO_ZSTD
-  ./scripts/config --enable CONFIG_EXT4_FS
-  ./scripts/config --enable CONFIG_VFAT_FS
-  ./scripts/config --enable CONFIG_NLS_CODEPAGE_437
-  ./scripts/config --enable CONFIG_NLS_ISO8859_1
-  ./scripts/config --enable CONFIG_BLK_DEV_NVME
-  ./scripts/config --enable CONFIG_MMC_DW
-  ./scripts/config --enable CONFIG_MMC_SDHCI
-  ./scripts/config --enable CONFIG_USB_XHCI_HCD
-  ./scripts/config --enable CONFIG_USB_DWC3
-  ./scripts/config --enable CONFIG_DRM_ROCKCHIP
-  make ARCH=arm64 olddefconfig
+    # Enable Full RK3588 Hardware (NPU, VPU, GPU, HDMI-In/Out, USB3, 2.5G LAN, NVMe, CAN, Wireless Monitor Mode)
+    ENABLE_OPTS=(
+        CONFIG_ROCKCHIP_RKNPU CONFIG_ROCKCHIP_RKNPU_DRM_GEM
+        CONFIG_VIDEO_ROCKCHIP_MPP CONFIG_VIDEO_ROCKCHIP_VPU CONFIG_VIDEO_ROCKCHIP_RGA
+        CONFIG_DRM_ROCKCHIP CONFIG_ROCKCHIP_DW_HDMI CONFIG_ROCKCHIP_DW_MIPI_DSI
+        CONFIG_DRM_PANFROST CONFIG_MALI_MIDGARD CONFIG_MALI_BIFROST
+        CONFIG_VIDEO_ROCKCHIP_HDMIRX
+        CONFIG_USB_XHCI_HCD CONFIG_USB_XHCI_PLATFORM CONFIG_USB_DWC3 CONFIG_USB_DWC3_OF_SIMPLE
+        CONFIG_TYPEC CONFIG_TYPEC_TCPM CONFIG_TYPEC_FUSB302
+        CONFIG_R8169 CONFIG_STMMAC_ETH CONFIG_PCIE_ROCKCHIP_DW_HOST CONFIG_NVME_CORE CONFIG_BLK_DEV_NVME
+        CONFIG_MMC_DW CONFIG_MMC_DW_ROCKCHIP CONFIG_MMC_SDHCI CONFIG_MMC_SDHCI_OF_ARASAN
+        CONFIG_I2C_RK3X CONFIG_SPI_ROCKCHIP CONFIG_PWM_ROCKCHIP CONFIG_CAN CONFIG_CAN_ROCKCHIP
+        CONFIG_BT CONFIG_BT_HCIBTUSB CONFIG_BT_HCIUART CONFIG_BT_HCIUART_H4 CONFIG_BT_HCIUART_BCM CONFIG_BT_HCIUART_RTL
+        CONFIG_CFG80211 CONFIG_CFG80211_WEXT CONFIG_MAC80211 CONFIG_MAC80211_MESH
+        CONFIG_IWLWIFI CONFIG_IWLMVM CONFIG_IWLDVM
+        CONFIG_MT7601U CONFIG_MT76x0U CONFIG_MT76x2U CONFIG_MT7921E CONFIG_MT7921U
+        CONFIG_ATH9K CONFIG_ATH9K_HTC CONFIG_ATH10K CONFIG_ATH10K_PCI
+        CONFIG_RT2X00 CONFIG_RT2800USB CONFIG_RTL8187 CONFIG_RTL8XXXU
+        CONFIG_RTW88 CONFIG_RTW88_8822BE CONFIG_RTW88_8822CE CONFIG_RTW88_8821CE CONFIG_RTW89
+        CONFIG_BRCMFMAC CONFIG_BRCMFMAC_SDIO CONFIG_BRCMFMAC_USB
+        CONFIG_USB_SERIAL CONFIG_USB_SERIAL_CH341 CONFIG_USB_SERIAL_CP210X CONFIG_USB_SERIAL_FTDI_SIO
+        CONFIG_TUN CONFIG_TAP CONFIG_BRIDGE CONFIG_NETFILTER_ADVANCED CONFIG_IP_NF_IPTABLES
+        CONFIG_SQUASHFS CONFIG_OVERLAY_FS CONFIG_FUSE_FS CONFIG_EXFAT_FS CONFIG_NTFS3_FS
+    )
+    for opt in "${ENABLE_OPTS[@]}"; do
+        ./scripts/config --enable "${opt}" || true
+    done
 
-  make -j"$(nproc)" ARCH=arm64 Image modules dtbs
-  KVER=$(make -s ARCH=arm64 kernelrelease)
-  echo "${KVER}" > "${STATE_DIR}/kernel_version.txt"
-  touch "${STATE_DIR}/03_compile.done"
+    # Convert remaining unset options to loadable modules (=m)
+    sed -i -E 's/^# (CONFIG_[A-Z0-9_]+) is not set$/\1=m/' .config
+
+    # Permanently disable incompatible/deprecated sensor & test drivers
+    DISABLE_OPTS=(CONFIG_DRM_NOUVEAU CONFIG_ROCKCHIP_MINIDUMP CONFIG_MALI_KUTF CONFIG_DMABUF_HEAPS_SRAM CONFIG_STMMAC_UIO)
+    for opt in "${DISABLE_OPTS[@]}"; do
+        ./scripts/config --disable "${opt}" || true
+    done
+
+    make olddefconfig
+    for opt in "${DISABLE_OPTS[@]}"; do
+        ./scripts/config --disable "${opt}" || true
+    done
+
+    sed -i -E "s/^(CONFIG_CXD2880_SPI_DRV|CONFIG_TOUCHSCREEN_FTS|CONFIG_TOUCHSCREEN_PARADE|CONFIG_TOUCHSCREEN_PARADE_BUTTON|CONFIG_TOUCHSCREEN_PARADE_DEBUG|CONFIG_TOUCHSCREEN_PARADE_DEBUG_MDL|CONFIG_TOUCHSCREEN_PARADE_DEVICETREE_SUPPORT|CONFIG_TOUCHSCREEN_PARADE_DEVICE_ACCESS|CONFIG_TOUCHSCREEN_PARADE_I2C|CONFIG_TOUCHSCREEN_PARADE_LOADER|CONFIG_TOUCHSCREEN_PARADE_MT_A|CONFIG_TOUCHSCREEN_PARADE_MT_B|CONFIG_TOUCHSCREEN_PARADE_PROXIMITY|CONFIG_TOUCHSCREEN_PARADE_SPI|CONFIG_TOUCHSCREEN_PARADE_VDEBUG|CONFIG_VIDEO_GS1662|CONFIG_VIDEO_ROCKCHIP_PREISP|CONFIG_TOUCHSCREEN_CYPRESS_CYTTSP5|CONFIG_TOUCHSCREEN_FOCALTECH[A-Z0-9_]*|CONFIG_ROCKCHIP_SECURE_OTP)=m/# \1 is not set/" .config
+    sed -i -E "/CONFIG_VIDEO_SC2310/! s/^(CONFIG_VIDEO_SC[0-9A-Z_]+)=m/# \1 is not set/" .config
+
+    sed -i "/max96712/s/^/# /g" drivers/media/i2c/Makefile
+    sed -i -E "/(ar2020|ar0822|mis2031|mis4001|max96714|max96722|max96756|og01a10|og02b10|os02k10|os04d10)/s/^/# /g" drivers/media/i2c/Makefile
+    sed -i "/rockchip-secure-otp/s/^/# /g" drivers/nvmem/Makefile
+    sed -i "/rkflash/s/^/# /g" drivers/Makefile
+    sed -i "/rk_nand/s/^/# /g" drivers/Makefile
+    sed -i "/lt7911d/s/^/# /g" drivers/misc/Makefile
+    sed -i "/rtc-rk630/s/^/# /g" drivers/rtc/Makefile
+    sed -i "/sensors/s/^/# /g" drivers/input/Makefile
+    sed -i "/display-serdes/s/^/# /g" drivers/mfd/Makefile
+
+    sed -i "/chipone_tddi/s/^/# /g" drivers/input/touchscreen/Makefile
+    sed -i "/rockchip_decompress_user/s/^/# /g" drivers/soc/rockchip/Makefile
+    sed -i "/\/rga\//s/^/# /g; /rga\\//s/^/# /g" drivers/video/rockchip/Makefile
+    sed -i "/isp\//s/^/# /g" drivers/media/platform/rockchip/Makefile
+    sed -i "/ispp\//s/^/# /g" drivers/media/platform/rockchip/Makefile
+    sed -i "s/.*isp_dvbm.o/video_rkisp-y += isp_dvbm.o/g" drivers/media/platform/rockchip/isp/Makefile
+    sed -i "/CONFIG_ROCKCHIP_RGA)/s/^/# /g" drivers/video/rockchip/Makefile
+    sed -i "/rk3562_can/s/^/# /g" drivers/net/can/rockchip/Makefile
+
+    make -j"$(nproc)" ARCH=arm64 KCFLAGS="-Wno-error" Image modules dtbs
+    KVER=$(make -s kernelrelease)
+    echo "${KVER}" > "${STATE_DIR}/kernel_version.txt"
+    touch "${STATE_DIR}/03_compile.done"
 else
-  KVER=$(cat "${STATE_DIR}/kernel_version.txt")
-  echo "[SKIP] Kernel ${KVER} already compiled."
+    echo "[SKIP] Kernel already compiled."
+    cd "${SRC_DIR}/linux-orangepi"
+    KVER=$(make -s kernelrelease)
+    echo "${KVER}" > "${STATE_DIR}/kernel_version.txt"
 fi
 
-echo "=================================================================="
-echo "[4/7] Compiling U-Boot Bootloader for Orange Pi 5 Plus (RK3588)..."
-echo "=================================================================="
-if [[ ! -f "${STATE_DIR}/04_uboot.done" ]]; then
-  cd "${SRC_DIR}/u-boot-orangepi"
-  BL31=$(find "${SRC_DIR}/rkbin" -name "rk3588_bl31_v*.elf" | sort -V | tail -n 1)
-  TPL=$(find "${SRC_DIR}/rkbin" -name "rk3588_ddr_lp4_2112MHz_lp5_2736MHz_v*.bin" | sort -V | tail -n 1)
-  if [[ -z "${BL31}" || -z "${TPL}" ]]; then
-    BL31=$(find "${SRC_DIR}/rkbin" -name "*rk3588*bl31*.elf" | head -n 1)
-    TPL=$(find "${SRC_DIR}/rkbin" -name "*rk3588*ddr*.bin" | head -n 1)
-  fi
-  echo "Using BL31: ${BL31}"
-  echo "Using DDR TPL: ${TPL}"
-  make distclean
-  make orangepi_5_plus_defconfig
-  make -j"$(nproc)" BL31="${BL31}" spl/u-boot-spl.bin u-boot.dtb u-boot.itb
-  ./tools/mkimage -n rk3588 -T rksd -d "${TPL}":spl/u-boot-spl.bin idbloader.img
-  cp -f idbloader.img "${WORK_DIR}/idbloader.img"
-  cp -f u-boot.itb "${WORK_DIR}/u-boot.itb"
-  touch "${STATE_DIR}/04_uboot.done"
+echo "[4/7] Compiling Official U-Boot Bootloader (idbloader.img & u-boot.itb)..."
+if [ ! -f "${STATE_DIR}/04_uboot.done" ]; then
+    cd "${SRC_DIR}/u-boot-orangepi"
+    export ARCH=arm64
+    export CROSS_COMPILE=aarch64-linux-gnu-
+    DDR_BIN=$(find "${SRC_DIR}/rkbin/bin/rk35" -name "rk3588_ddr_lp4_2112MHz_lp5_2400MHz_*.bin" | sort | tail -n 1)
+    BL31_ELF=$(find "${SRC_DIR}/rkbin/bin/rk35" -name "rk3588_bl31_*.elf" | sort | tail -n 1)
+    make orangepi_5_plus_defconfig
+    make -j"$(nproc)" BL31="${BL31_ELF}" KCFLAGS="-Wno-error=enum-int-mismatch -Wno-error" spl/u-boot-spl.bin u-boot.dtb u-boot.itb
+    ./tools/mkimage -n rk3588 -T rksd -d "${DDR_BIN}:spl/u-boot-spl.bin" "${WORK_DIR}/idbloader.img"
+    cp -f u-boot.itb "${WORK_DIR}/u-boot.itb"
+    touch "${STATE_DIR}/04_uboot.done"
 else
-  echo "[SKIP] U-Boot binaries (idbloader.img & u-boot.itb) already compiled."
+    echo "[SKIP] U-Boot already compiled."
 fi
 
-echo "=================================================================="
-echo "[5/7] Building Kali Linux ARM64 RootFS + Full Desktop & Tools..."
-echo "=================================================================="
-if [[ ! -f "${STATE_DIR}/05_rootfs.done" ]]; then
-  rm -rf "${ROOTFS_DIR}"
-  mkdir -p "${ROOTFS_DIR}"
-  stdbuf -oL -eL debootstrap --arch=arm64 --foreign kali-rolling "${ROOTFS_DIR}" "${KALI_MIRROR}"
+echo "[5/7] Building Kali Linux ARM64 RootFS with Full GNOME Desktop..."
+if [ ! -f "${STATE_DIR}/05_rootfs.done" ]; then
+    rm -rf "${ROOTFS_DIR:?}/"*
+    debootstrap --arch=arm64 --foreign kali-rolling "${ROOTFS_DIR}" "${KALI_MIRROR}"
+    cp /usr/bin/qemu-aarch64-static "${ROOTFS_DIR}/usr/bin/"
 
-  mkdir -p "${ROOTFS_DIR}/usr/bin"
-  cp -f /usr/bin/qemu-aarch64-static "${ROOTFS_DIR}/usr/bin/" 2>/dev/null || true
+    mount -t proc /proc "${ROOTFS_DIR}/proc"
+    mount --rbind /sys "${ROOTFS_DIR}/sys"
+    mount --rbind /dev "${ROOTFS_DIR}/dev"
 
-  mount -t proc /proc "${ROOTFS_DIR}/proc"
-  mount --rbind /sys "${ROOTFS_DIR}/sys"
-  mount --rbind /dev "${ROOTFS_DIR}/dev"
+    chroot "${ROOTFS_DIR}" /debootstrap/debootstrap --second-stage
 
-  stdbuf -oL -eL chroot "${ROOTFS_DIR}" /debootstrap/debootstrap --second-stage
-
-  cat > "${ROOTFS_DIR}/etc/apt/sources.list" <<EOF
+    cat <<EOF > "${ROOTFS_DIR}/etc/apt/sources.list"
 deb ${KALI_MIRROR} kali-rolling main contrib non-free non-free-firmware
 EOF
 
-  echo "kali-opi5plus" > "${ROOTFS_DIR}/etc/hostname"
-  cat > "${ROOTFS_DIR}/etc/hosts" <<EOF
+    echo "kali-opi5plus" > "${ROOTFS_DIR}/etc/hostname"
+    cat <<EOF > "${ROOTFS_DIR}/etc/hosts"
 127.0.0.1   localhost
 127.0.1.1   kali-opi5plus
-::1         localhost ip6-localhost ip6-loopback
 EOF
 
-  stdbuf -oL -eL chroot "${ROOTFS_DIR}" /bin/bash -c "
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get update
-    apt-get install -y --no-install-recommends \
-      kali-linux-core kali-desktop-xfce xorg xserver-xorg-video-fbdev \
-      dbus-x11 network-manager openssh-server sudo curl wget git vim nano \
-      htop net-tools wireless-tools iw wpasupplicant rfkill bluetooth bluez \
-      usbutils pciutils parted cloud-guest-utils gdisk zram-tools \
-      tigervnc-standalone-server tigervnc-common firmware-linux-free \
-      aircrack-ng nmap tcpdump wireshark-common macchanger reaver bully \
-      pixiewps hcxdumptool hcxtools kismet can-utils i2c-tools spi-tools \
-      python3 python3-pip
-    apt-get clean
-    rm -rf /var/lib/apt/lists/*
-  "
+    chroot "${ROOTFS_DIR}" /bin/bash -c "
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -y
+        apt-get install -y --no-install-recommends \
+            kali-linux-core kali-desktop-gnome gdm3 \
+            network-manager openssh-server sudo locales tzdata \
+            xorg xserver-xorg-video-fbdev tightvncserver dbus-x11 \
+            wireless-tools wpasupplicant iw aircrack-ng rfkill bluez \
+            htop nano curl wget net-tools pciutils usbutils parted cloud-guest-utils
+        sed -i 's/# en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen
+        locale-gen
+        apt-get clean
+    "
 
-  # Install Kernel Modules & Firmware into RootFS
-  cd "${SRC_DIR}/linux-orangepi"
-  make ARCH=arm64 INSTALL_MOD_PATH="${ROOTFS_DIR}" modules_install
-  mkdir -p "${ROOTFS_DIR}/lib/firmware"
-  cp -rf "${SRC_DIR}/orangepi-firmware/"* "${ROOTFS_DIR}/lib/firmware/" 2>/dev/null || true
+    cd "${SRC_DIR}/linux-orangepi"
+    make ARCH=arm64 INSTALL_MOD_PATH="${ROOTFS_DIR}" modules_install
+    mkdir -p "${ROOTFS_DIR}/lib/firmware"
+    cp -rf "${SRC_DIR}/orangepi-firmware/"* "${ROOTFS_DIR}/lib/firmware/" 2>/dev/null || true
 
-  # Configure Xorg fbdev + VNC + Users + Auto-Resize Helper
-  mkdir -p "${ROOTFS_DIR}/etc/X11/xorg.conf.d"
-  cat > "${ROOTFS_DIR}/etc/X11/xorg.conf.d/20-fbdev.conf" <<EOF
+    mkdir -p "${ROOTFS_DIR}/etc/X11/xorg.conf.d"
+    cat <<EOF > "${ROOTFS_DIR}/etc/X11/xorg.conf.d/20-fbdev.conf"
 Section "Device"
     Identifier  "Rockchip FBDEV"
     Driver      "fbdev"
@@ -276,47 +216,39 @@ Section "Device"
 EndSection
 EOF
 
-  chroot "${ROOTFS_DIR}" /bin/bash -c "
-    id -u cloner >/dev/null 2>&1 || useradd -m -G sudo,video,audio,render,input,netdev,plugdev,dialout -s /bin/bash cloner
-    echo 'root:farzad' | chpasswd
-    echo 'cloner:farzad' | chpasswd
-    echo 'cloner ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/cloner
-    chmod 0440 /etc/sudoers.d/cloner
-    mkdir -p /home/cloner/.vnc
-    echo 'farzad' | vncpasswd -f > /home/cloner/.vnc/passwd
-    chmod 600 /home/cloner/.vnc/passwd
-    chown -R cloner:cloner /home/cloner/.vnc
-    systemctl enable NetworkManager ssh lightdm bluetooth 2>/dev/null || true
-  "
+    chroot "${ROOTFS_DIR}" /bin/bash -c "
+        id -u cloner &>/dev/null || useradd -m -G sudo,video,audio,render,input,netdev,plugdev,dialout -s /bin/bash cloner
+        echo 'root:farzad' | chpasswd
+        echo 'cloner:farzad' | chpasswd
+        echo 'cloner ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/cloner
+        chmod 0440 /etc/sudoers.d/cloner
+        mkdir -p /home/cloner/.vnc
+        echo farzad | vncpasswd -f > /home/cloner/.vnc/passwd
+        chmod 600 /home/cloner/.vnc/passwd
+        chown -R cloner:cloner /home/cloner/.vnc
+        systemctl enable NetworkManager ssh gdm3 bluetooth 2>/dev/null || true
+    "
 
-  umount -R -l "${ROOTFS_DIR}/proc" "${ROOTFS_DIR}/sys" "${ROOTFS_DIR}/dev" 2>/dev/null || true
-  touch "${STATE_DIR}/05_rootfs.done"
+    umount -R -l "${ROOTFS_DIR}/proc" "${ROOTFS_DIR}/sys" "${ROOTFS_DIR}/dev" 2>/dev/null || true
+    touch "${STATE_DIR}/05_rootfs.done"
 else
-  echo "[SKIP] Kali RootFS already built."
+    echo "[SKIP] Kali RootFS already built."
 fi
 
-echo "=================================================================="
-echo "[6/7] Creating 7GB Image (p1=EFI, p2=Boot, p3=Root 4.5G, p4=Swap 1G) + U-Boot..."
-echo "=================================================================="
+echo "[6/7] Creating 7GB U-Boot Image (p1=EFI 512M, p2=Boot 1G, p3=Root 4.5G, p4=Swap ~1G)..."
+cd "${WORK_DIR}"
 KVER=$(cat "${STATE_DIR}/kernel_version.txt")
-rm -f "${IMG_RAW}" "${IMG_ZST}"
+rm -f "${IMG_RAW}"
 truncate -s 7G "${IMG_RAW}"
 
-# Partition Layout:
-# Reserve sectors 34..32767 (16MB) for U-Boot idbloader.img & u-boot.itb
-# p1: 512M EFI (FAT32)
-# p2: 1G Boot (EXT4)
-# p3: 4.5G Root (EXT4)
-# p4: Remaining (~1G) Swap
 sgdisk --zap-all "${IMG_RAW}"
-sgdisk -n 1:32768:+512M -t 1:EF00 -c 1:"EFI" "${IMG_RAW}"
-sgdisk -n 2:0:+1024M   -t 2:8300 -c 2:"BOOT" "${IMG_RAW}"
-sgdisk -n 3:0:+4608M   -t 3:8300 -c 3:"KALI_ROOT" "${IMG_RAW}"
-sgdisk -n 4:0:0        -t 4:8200 -c 4:"KALI_SWAP" "${IMG_RAW}"
+sgdisk -n 1:32768:+512M   -t 1:EF00 -c 1:"EFI"       "${IMG_RAW}"
+sgdisk -n 2:0:+1024M      -t 2:8300 -c 2:"BOOT"      "${IMG_RAW}"
+sgdisk -n 3:0:+4608M      -t 3:8300 -c 3:"KALI_ROOT" "${IMG_RAW}"
+sgdisk -n 4:0:0           -t 4:8200 -c 4:"KALI_SWAP" "${IMG_RAW}"
 
-# Write U-Boot Bootloader to reserved sectors before p1
-dd if="${WORK_DIR}/idbloader.img" of="${IMG_RAW}" seek=64 conv=notrunc,fsync status=none
-dd if="${WORK_DIR}/u-boot.itb" of="${IMG_RAW}" seek=16384 conv=notrunc,fsync status=none
+dd if="${WORK_DIR}/idbloader.img" of="${IMG_RAW}" seek=64    conv=notrunc,fsync status=none
+dd if="${WORK_DIR}/u-boot.itb"    of="${IMG_RAW}" seek=16384 conv=notrunc,fsync status=none
 
 LOOP=$(losetup -fP --show "${IMG_RAW}")
 mkfs.vfat -F 32 -n "EFI" "${LOOP}p1"
@@ -329,35 +261,32 @@ UUID_BOOT=$(blkid -s UUID -o value "${LOOP}p2")
 UUID_ROOT=$(blkid -s UUID -o value "${LOOP}p3")
 UUID_SWAP=$(blkid -s UUID -o value "${LOOP}p4")
 
-mkdir -p "${MNT_DIR}"
+umount -R -l "${MNT_DIR}" 2>/dev/null || true
 mount "${LOOP}p3" "${MNT_DIR}"
 mkdir -p "${MNT_DIR}/boot"
 mount "${LOOP}p2" "${MNT_DIR}/boot"
 mkdir -p "${MNT_DIR}/boot/efi"
 mount "${LOOP}p1" "${MNT_DIR}/boot/efi"
 
-echo "Syncing RootFS into p3 (KALI_ROOT)..."
+echo "Syncing Kali RootFS into p3..."
 rsync -aHAX --info=progress2 "${ROOTFS_DIR}/" "${MNT_DIR}/"
 
-# Install Kernel Image, System.map, Config, DTBs & extlinux.conf into p2 (/boot)
 cd "${SRC_DIR}/linux-orangepi"
-cp -f "arch/arm64/boot/Image" "${MNT_DIR}/boot/vmlinuz-${KVER}"
-cp -f ".config" "${MNT_DIR}/boot/config-${KVER}"
-cp -f "System.map" "${MNT_DIR}/boot/System.map-${KVER}"
-mkdir -p "${MNT_DIR}/boot/dtbs/${KVER}/rockchip" "${MNT_DIR}/boot/dtb/rockchip"
-cp -f arch/arm64/boot/dts/rockchip/*.dtb "${MNT_DIR}/boot/dtbs/${KVER}/rockchip/"
-cp -f arch/arm64/boot/dts/rockchip/rk3588-orangepi-5-plus.dtb "${MNT_DIR}/boot/dtb/rockchip/"
+cp arch/arm64/boot/Image "${MNT_DIR}/boot/vmlinuz-${KVER}"
+cp .config "${MNT_DIR}/boot/config-${KVER}"
+cp System.map "${MNT_DIR}/boot/System.map-${KVER}"
+mkdir -p "${MNT_DIR}/boot/dtbs/${KVER}/rockchip"
+cp -rf arch/arm64/boot/dts/rockchip/*.dtb "${MNT_DIR}/boot/dtbs/${KVER}/rockchip/"
+cp -f arch/arm64/boot/dts/rockchip/rk3588-orangepi-5-plus.dtb "${MNT_DIR}/boot/dtbs/${KVER}/rockchip/"
 
-# Generate initramfs inside chroot
 mount -t proc /proc "${MNT_DIR}/proc"
 mount --rbind /sys "${MNT_DIR}/sys"
 mount --rbind /dev "${MNT_DIR}/dev"
 chroot "${MNT_DIR}" update-initramfs -c -k "${KVER}"
 umount -R -l "${MNT_DIR}/proc" "${MNT_DIR}/sys" "${MNT_DIR}/dev" 2>/dev/null || true
 
-# Configure U-Boot extlinux.conf
 mkdir -p "${MNT_DIR}/boot/extlinux"
-cat > "${MNT_DIR}/boot/extlinux/extlinux.conf" <<EOF
+cat <<EOF > "${MNT_DIR}/boot/extlinux/extlinux.conf"
 timeout 30
 default Kali-OPI5Plus-6.1
 
@@ -368,26 +297,25 @@ label Kali-OPI5Plus-6.1
     append root=UUID=${UUID_ROOT} rw rootwait console=ttyS2,1500000 console=tty1 video=HDMI-A-1:1920x1080@60 cgroup_enable=cpuset cgroup_memory=1 cgroup_enable=memory swapaccount=1
 EOF
 
-# Configure /etc/fstab with p1=EFI, p2=Boot, p3=Root, p4=Swap
-cat > "${MNT_DIR}/etc/fstab" <<EOF
-UUID=${UUID_ROOT}  /          ext4  defaults,noatime,errors=remount-ro  0  1
-UUID=${UUID_BOOT}  /boot      ext4  defaults,noatime                    0  2
-UUID=${UUID_EFI}   /boot/efi  vfat  umask=0077                          0  1
-UUID=${UUID_SWAP}  none       swap  sw                                  0  0
+cat <<EOF > "${MNT_DIR}/etc/fstab"
+UUID=${UUID_ROOT}   /           ext4    defaults,noatime,errors=remount-ro  0   1
+UUID=${UUID_BOOT}   /boot       ext4    defaults,noatime                    0   2
+UUID=${UUID_EFI}    /boot/efi   vfat    umask=0077                          0   1
+UUID=${UUID_SWAP}   none        swap    sw                                  0   0
 EOF
 
 sync
 umount -R -l "${MNT_DIR}"
 losetup -d "${LOOP}"
 
-echo "=================================================================="
 echo "[7/7] Compressing Final Image with ZSTD & Cleaning Raw Image..."
-echo "=================================================================="
+cd "${WORK_DIR}"
+rm -f "${IMG_ZST}"
 zstd -T0 -6 --sparse "${IMG_RAW}" -o "${IMG_ZST}"
 rm -f "${IMG_RAW}"
 
-echo "=================================================================="
+echo "=================================================="
 echo "SUCCESS! Full-Hardware Kali U-Boot Image Ready:"
 ls -lh "${IMG_ZST}"
-echo "Users: root / cloner | Password: farzad | VNC Password: farzad"
-echo "=================================================================="
+echo "User: root & cloner | Password: farzad | VNC Password: farzad"
+echo "=================================================="
