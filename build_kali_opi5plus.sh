@@ -51,7 +51,7 @@ echo "[2/7] Cloning Kernel, Firmware, U-Boot & RKBIN Sources..."
 if [ ! -f "${STATE_DIR}/02_clone.done" ]; then
     cd "${SRC_DIR}"
     [ -d "linux-orangepi" ] || git clone --depth=1 -b orange-pi-6.1-rk35xx https://github.com/orangepi-xunlong/linux-orangepi.git
-    [ -d "orangepi-firmware" ] || git clone --depth=1 https://github.com/orangepi-xunlong/orangepi-firmware.git
+    [ -d "orangepi-firmware" ] || git clone --depth=1 https://github.com/orangepi-xunlong/firmware.git
     [ -d "u-boot-orangepi" ] || git clone --depth=1 -b v2017.09-rk3588 https://github.com/orangepi-xunlong/u-boot-orangepi.git
     [ -d "rkbin" ] || git clone --depth=1 https://github.com/rockchip-linux/rkbin.git
     touch "${STATE_DIR}/02_clone.done"
