@@ -133,14 +133,15 @@ if [ ! -f "${STATE_DIR}/05_rootfs.done" ]; then
 
     echo "arch-opi5plus" > "${ROOTFS_DIR}/etc/hostname"
     
-    # تنظیم مخازن و فعال‌سازی پکیج‌ها داخل چروت
+    #Configure mirrors and install packages inside chroot
     chroot "${ROOTFS_DIR}" /bin/bash -c "
         pacman-key --init
         pacman-key --populate archlinuxarm
         pacman -Syu --noconfirm --needed base base-devel git gnome gdm networkmanager wpa_supplicant wireless_tools htop nano curl wget net-tools pciutils usbutils sudo zstd
         systemctl enable gdm NetworkManager
+
         
-        # ساخت کاربر کلونر و تنظیم رمزها
+        # Create cloner user and configure passwords
         useradd -m -G wheel -s /bin/bash cloner
         echo 'root:farzad' | chpasswd
         echo 'cloner:farzad' | chpasswd
