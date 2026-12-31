@@ -1,4 +1,4 @@
-Output: name: Build Arch Linux ARM U-Boot Image
+name: Build Arch Linux ARM U-Boot Image
 
 on:
   workflow_dispatch:
@@ -10,13 +10,13 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Free 87126297 Space on Runner
+      - name: Free Disk Space on Runner
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android /opt/hostedtoolcache/CodeQL
           sudo docker image prune --all --force || true
           df -h
 
-      - name: Build Arch Linux ARM U-Boot Image
+      - name: Build Arch U-Boot Image
         run: |
           chmod +x Archlinux_opi5_plus_uboot.sh
           sudo bash ./Archlinux_opi5_plus_uboot.sh
@@ -24,6 +24,6 @@ jobs:
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ArchLinux-OrangePi5Plus-UBOOT-Build
+          name: Arch-OrangePi5Plus-UBOOT-Build
           path: /opt/build_image_opi5plus/ArchLinux-OrangePi5Plus-RK3588-1.0-GNOME-UBOOT.img.zst
           retention-days: 5
