@@ -18,8 +18,8 @@ jobs:
 
       - name: Build Arch Linux ARM U-Boot Image
         run: |
-          chmod +x build_arch_opi5plus.sh
-          sudo bash ./build_arch_opi5plus.sh
+          chmod +x Archlinux_opi5_plus_uboot.sh
+          sudo bash ./Archlinux_opi5_plus_uboot.sh
 
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
