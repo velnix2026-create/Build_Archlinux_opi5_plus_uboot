@@ -147,7 +147,7 @@ if [ ! -f "${STATE_DIR}/05_rootfs.done" ]; then
         echo 'cloner:farzad' | chpasswd
         echo '%wheel ALL=(ALL:ALL) NOPASSWD: ALL' > /etc/sudoers.d/wheel
 
-        # نصب yay برای دسترسی به AUR به عنوان کاربر cloner
+        # # Install yay to access the AUR as the cloner user
         su - cloner -c 'git clone https://aur.archlinux.org/yay-bin.git /tmp/yay-bin && cd /tmp/yay-bin && makepkg -si --noconfirm'
         
         sed -i 's/#en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen
